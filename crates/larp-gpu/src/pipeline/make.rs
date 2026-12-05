@@ -117,6 +117,8 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        // What this making is filed under on disk (`super::blobs::remember`).
+        super::blobs::key(&self.key);
         if let Some(why) = left_out(&self.shaders) {
             tracing::info!(pipeline = %self.key, reason = why, "pipeline: left out");
             let _ = self.made.set(None);
@@ -907,10 +909,25 @@ fn queue(p: &Arc<Pending>) {
     if p.warmed.load(Ordering::Relaxed) {
         return;
     }
+    // Its blob is on disk already (`super::blobs::on_disk_by_key`): a
+    // graphics pipeline made now is made for that blob alone and let go
+    // again (`Pending::make`), and its first draw makes it from the blob in
+    // a few milliseconds. One run visited 102,401 of them at its start for
+    // that: 12 workers busy for 211 s, 24.7 ms each, and 20 entries written.
+    // Not so a compute pipeline: that one is kept from its making, and the
+    // start is where it is made (the slowest to make again from a blob).
+    if !p.computes() && super::blobs::on_disk_by_key(&p.key) {
+        SKIPPED.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
         start(p, QUEUED);
     }
 }
+
+/// Pipelines not queued at their creation or from the list because their
+/// blob was on disk already ([`queue`]).
+static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
@@ -936,6 +953,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 /// variant is handled by [`ready`], including its usual cache lookup.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
+    let _ = STARTED.set(Instant::now());
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let list = super::created::list();
@@ -983,6 +1001,10 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
+
+/// When the listed pipelines were first queued (the start's line,
+/// [`say_start_counts`]).
+static STARTED: OnceLock<Instant> = OnceLock::new();
 
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
@@ -1075,6 +1097,8 @@ fn progress() {
                     if std::env::var_os("LARP_PRELOAD").is_some_and(|v| v != "0") {
                         preload_done(made);
                     }
+                    say_start_counts();
+                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);
@@ -1382,6 +1406,7 @@ static PEAK: AtomicU64 = AtomicU64::new(0);
 fn say_drained() {
     use super::blobs::{LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
+        say_start_counts();
         tracing::debug!(
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
@@ -1407,6 +1432,36 @@ fn say_drained() {
             "host pipelines: all made"
         );
     }
+}
+
+/// Once, at INFO: what the start's batch came to. A warm start that skipped
+/// every listed pipeline says so here (one run visited 102,401 of them at
+/// its start, 12 workers busy for 211 s, 20 entries written).
+fn say_start_counts() {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        let [no_entry, damaged, refused] = super::blobs::start_counts();
+        let (cached, translated) = crate::shader_cache::counts();
+        let since = STARTED.get().map_or(0.0, |s| s.elapsed().as_secs_f64());
+        tracing::info!(
+            start_s = format_args!("{since:.1}"),
+            workers = WORKERS.load(Ordering::Relaxed),
+            workers_making_s = WORKER_NS[1].load(Ordering::Relaxed) / 1_000_000_000,
+            workers_waiting_s = WORKER_NS[0].load(Ordering::Relaxed) / 1_000_000_000,
+            loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
+            made_without_blob = super::blobs::MADE.load(Ordering::Relaxed),
+            no_entry,
+            damaged,
+            refused,
+            passed_over = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
+            skipped_blob_on_disk = SKIPPED.load(Ordering::Relaxed),
+            translations_cached = cached,
+            translations_made = translated,
+            "pipelines: the start's batch is made (created with their blob and made without one, by \
+             reason; the ones skipped because their blob was on disk already; and what the shader \
+             translations came to)"
+        );
+    });
 }
 
 /// Breakable-glass alpha prepass pixel shader that crashes AMD's `amdxc64`

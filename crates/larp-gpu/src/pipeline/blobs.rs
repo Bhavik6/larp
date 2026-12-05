@@ -415,6 +415,10 @@ struct Counts {
     write: Timed,
     get_blob: Timed,
     read: Timed,
+    /// Writes of the names, their bytes, and the times they took.
+    names: AtomicU64,
+    names_bytes: AtomicU64,
+    names_write: Timed,
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
@@ -435,6 +439,9 @@ static COUNTS: Counts = Counts {
     write: Timed::new(),
     get_blob: Timed::new(),
     read: Timed::new(),
+    names: AtomicU64::new(0),
+    names_bytes: AtomicU64::new(0),
+    names_write: Timed::new(),
     with_blob: [const { Timed::new() }; 3],
     without: [const { Timed::new() }; 3],
     blob_bytes: [const { AtomicU64::new(0) }; 3],
@@ -446,9 +453,157 @@ static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 /// Pipelines not created because their entry was there ([`unless_on_disk`]).
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
 
+/// What the start's batch came to, for its one line at INFO (`super::make`):
+/// pipelines with no entry on disk, a damaged one, and blobs the host refused.
+pub(crate) fn start_counts() -> [u64; 3] {
+    let refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner()).values().sum();
+    [COUNTS.absent.load(Relaxed), COUNTS.damaged.load(Relaxed), refused]
+}
+
 /// Blobs handed to the writer and not on disk yet, by name: a second
 /// pipeline of the same name meanwhile is given this one.
 static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
+
+thread_local! {
+    /// The key of the title pipeline this thread makes next ([`key`]), for
+    /// [`remember`].
+    static KEY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Names the pipeline this thread makes next: its key across runs
+/// (`super::make::Pending::key`).
+pub(crate) fn key(text: &str) {
+    KEY.with(|k| *k.borrow_mut() = text.to_owned());
+}
+
+/// The key [`key`] named on this thread.
+fn key_now() -> String {
+    KEY.with(|k| k.borrow().clone())
+}
+
+/// The entry each pipeline's key has on disk, as `blob-names.bin` holds it:
+/// what lets the next start know which of the title's pipelines it has
+/// already and skip describing and checking every one of them again
+/// ([`on_disk_by_key`]).
+static KNOWN: Mutex<Option<HashMap<String, [u8; 16]>>> = Mutex::new(None);
+
+/// Keys found or written since the names were last written.
+static FRESH: Mutex<Vec<(String, [u8; 16])>> = Mutex::new(Vec::new());
+
+/// The names' file beside the entries, its tag, and a record's bytes: the
+/// pipeline's key and its entry's name, 16 each.
+const NAMES_FILE: &str = "blob-names.bin";
+const NAMES_TAG: &[u8; 8] = b"VICBLNK1";
+const NAME_RECORD: usize = 32;
+
+/// Bytes as hex digits, and back.
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    out
+}
+
+fn unhex(text: &str) -> Option<[u8; 16]> {
+    if text.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// The names a file's bytes hold: the tag, then records of a key and its
+/// entry's name, a torn last record left out.
+fn parse_names(bytes: &[u8]) -> HashMap<String, [u8; 16]> {
+    let mut map = HashMap::new();
+    if !bytes.starts_with(NAMES_TAG) {
+        return map;
+    }
+    for record in bytes[NAMES_TAG.len()..].chunks_exact(NAME_RECORD) {
+        let (key, name) = record.split_at(16);
+        map.insert(hex(key), <[u8; 16]>::try_from(name).unwrap_or([0; 16]));
+    }
+    map
+}
+
+/// The names known so far, read on first use; `None` with no cache folder.
+fn with_known<T>(f: impl FnOnce(&mut HashMap<String, [u8; 16]>) -> T) -> Option<T> {
+    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if known.is_none() {
+        let dir = entries()?;
+        let map = parse_names(&std::fs::read(dir.join(NAMES_FILE)).unwrap_or_default());
+        tracing::debug!(known = map.len(), "pipeline blobs: pipelines whose entry is known");
+        *known = Some(map);
+    }
+    Some(f(known.as_mut()?))
+}
+
+/// Whether the pipeline with `key` has its blob on disk already: made at the
+/// start, such a pipeline is made only for its blob and let go again
+/// (`super::make`), so there is nothing to make.
+pub(crate) fn on_disk_by_key(key: &str) -> bool {
+    with_known(|known| known.contains_key(key)).unwrap_or(false)
+}
+
+/// Notes that the pipeline with `key` has its blob on disk under `name`.
+fn remember(key: &str, name: &str) {
+    let Some(name) = unhex(name) else { return };
+    if !with_known(|known| known.insert(key.to_owned(), name).is_none()).unwrap_or(false) {
+        return;
+    }
+    FRESH.lock().unwrap_or_else(|e| e.into_inner()).push((key.to_owned(), name));
+}
+
+/// Whether names wait to be written.
+fn names_waiting() -> bool {
+    !FRESH.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+}
+
+/// Writes the names, whole: the file read back is a map, and a run killed
+/// while writing leaves the one before it.
+fn write_names() {
+    let Some(dir) = entries() else { return };
+    let began = Instant::now();
+    let done = with_known(|known| {
+        let mut fresh = FRESH.lock().unwrap_or_else(|e| e.into_inner());
+        if fresh.is_empty() {
+            return false;
+        }
+        let mut out = Vec::with_capacity(NAMES_TAG.len() + known.len() * NAME_RECORD);
+        out.extend_from_slice(NAMES_TAG);
+        for (key, name) in known.iter() {
+            if let Some(number) = unhex(key) {
+                out.extend_from_slice(&number);
+                out.extend_from_slice(name);
+            }
+        }
+        let path = dir.join(NAMES_FILE);
+        let tmp = path.with_extension("tmp");
+        match std::fs::write(&tmp, &out).and_then(|()| std::fs::rename(&tmp, &path)) {
+            Ok(()) => {
+                fresh.clear();
+                COUNTS.names.fetch_add(1, Relaxed);
+                COUNTS.names_bytes.store(out.len() as u64, Relaxed);
+                true
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                tracing::warn!(error = %e, "pipeline blobs: the names of the entries are not written");
+                false
+            }
+        }
+    })
+    .unwrap_or(false);
+    if done {
+        COUNTS.names_write.add(began.elapsed());
+    }
+}
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -458,9 +613,11 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
+    let key = key_now();
     if WARMING.get().0 && kind != "compute" && on_disk(name) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
+        remember(&key, name);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
@@ -477,6 +634,7 @@ pub(crate) fn pipeline(
                     COUNTS.with_blob[kind].add(created.elapsed());
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
+                    remember(&key, name);
                     crate::host::trail(|| {
                         format!(
                             "pipeline blobs: created {} from its blob in {:.1} ms",
@@ -542,7 +700,7 @@ pub(crate) fn pipeline(
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => queue(&key, name, blob, replace),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -559,20 +717,20 @@ pub(crate) fn pipeline(
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { key: String, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
 /// Hands `blob` to the writer.
-fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
+fn queue(key: &str, name: &str, blob: Arc<[u8]>, replace: bool) {
     QUEUED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(HashMap::new)
         .insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
+    if !send(Job::Entry { key: key.to_owned(), name: name.to_owned(), blob, replace }) {
         forget(name);
     }
 }
@@ -599,12 +757,17 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
+                    Job::Entry { key, name, blob, replace } => {
+                        if write(&name, &blob, replace) {
+                            remember(&key, &name);
+                        }
                         forget(&name);
                     }
                     Job::Created => {
                         save_created();
+                        // The names go out with the list (in a few calls after
+                        // the entries were written, and at the end).
+                        write_names();
                         say("a save of the list");
                     }
                 }
@@ -625,12 +788,12 @@ fn send(job: Job) -> bool {
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
-fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
+fn write(name: &str, blob: &[u8], replace: bool) -> bool {
+    let Some(dir) = entries() else { return false };
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(&dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let began = Instant::now();
     let tmp = path.with_extension("tmp");
@@ -649,12 +812,14 @@ fn write(name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+            false
         }
     }
 }
@@ -671,7 +836,7 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written {
+    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !names_waiting() {
         return;
     }
     LAST.store(now, Relaxed);
@@ -686,6 +851,7 @@ pub(crate) fn end() {
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
     }
+    write_names();
     say("the end");
 }
 
@@ -725,6 +891,13 @@ fn say(at: &str) {
         writes = %COUNTS.write.text(),
         get_cached_blob = %COUNTS.get_blob.text(),
         reads = %COUNTS.read.text(),
+        names = format_args!(
+            "{} known, written {} times ({:.1} MB, {})",
+            KNOWN.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len),
+            COUNTS.names.load(Relaxed),
+            COUNTS.names_bytes.load(Relaxed) as f64 / 1e6,
+            COUNTS.names_write.text()
+        ),
         create_with_blob = %by_kind(&COUNTS.with_blob),
         create_without = %by_kind(&COUNTS.without),
         blob_mb = %blob_mb,
@@ -739,4 +912,25 @@ fn say(at: &str) {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn report() {
     say("the diagnostics report");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_read_back_and_a_torn_record_is_left_out() {
+        let key = "0123456789abcdef0123456789abcdef";
+        assert_eq!(unhex(&hex(&unhex(key).unwrap())), unhex(key));
+        assert!(unhex("not hex").is_none());
+        let mut bytes = NAMES_TAG.to_vec();
+        bytes.extend_from_slice(&unhex(key).unwrap());
+        bytes.extend_from_slice(&[7u8; 16]);
+        assert_eq!(parse_names(&bytes).get(key), Some(&[7u8; 16]));
+        // A run killed while writing leaves a part of a record: not read.
+        bytes.extend_from_slice(&[1, 2, 3]);
+        assert_eq!(parse_names(&bytes).len(), 1);
+        assert!(parse_names(b"VICBLNK0 and more").is_empty());
+        assert!(parse_names(&[]).is_empty());
+    }
 }

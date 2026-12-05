@@ -226,9 +226,14 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
             .open(dir.join(name))
     };
     let (data, index) = (open("data.bin")?, open("index.bin")?);
+    let identity = identity();
+    // Said with both lines: a store emptied by a change of the decoder (or of
+    // its tables) says which identity emptied it, and one of the same
+    // identity as the last run says the change was not the decoder's.
+    let identity_hex: String = identity[..8].iter().map(|b| format!("{b:02x}")).collect();
     let mut header = [0u8; HEADER as usize];
     header[..16].copy_from_slice(MAGIC);
-    header[16..].copy_from_slice(&identity());
+    header[16..].copy_from_slice(&identity);
     let ours = |file: &std::fs::File| {
         let mut found = [0u8; HEADER as usize];
         read_all_at(file, &mut found, 0).is_ok() && found == header
@@ -242,6 +247,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         tracing::info!(
             dir = %dir.display(),
             emptied_mb = had >> 20,
+            identity = %identity_hex,
             "dstorage store: new (another decoder, format or none before)"
         );
         return Ok(Files {
@@ -296,6 +302,7 @@ fn load(store: &Store, dir: &Path) -> std::io::Result<Files> {
         bad_records = bad,
         torn_index_bytes = index_len - index_end,
         unindexed_data_bytes = data_len - data_end,
+        identity = %identity_hex,
         "dstorage store: read"
     );
     *store.index.write().unwrap_or_else(|e| e.into_inner()) = map;
