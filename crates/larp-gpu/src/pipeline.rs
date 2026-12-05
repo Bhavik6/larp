@@ -593,9 +593,10 @@ pub(crate) fn quad_pipeline<'a>(this: This) -> Option<&'a host::HostPipeline> {
     make::ready(p.quad.get_or_init(|| make::shared(make::Pending::quad_of(&p.host))))
 }
 
-/// Host pipelines queued and not made yet.
-pub(crate) fn making() -> u64 {
-    make::waiting()
+/// Pipelines being made now, by the workers and by the title's threads
+/// (the frame line's "being made").
+pub(crate) fn being_made() -> u64 {
+    make::being_made()
 }
 
 /// Host pipelines, for the performance panel: made (compiled by the

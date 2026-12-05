@@ -12299,7 +12299,7 @@ impl Plots {
         larp_tracy::plot!("draws", d[0]);
         larp_tracy::plot!("dispatches", d[1]);
         larp_tracy::plot!("draws dropped", d[2]);
-        larp_tracy::plot!("pipelines being made", crate::pipeline::making() as f64);
+        larp_tracy::plot!("pipelines being made", crate::pipeline::being_made() as f64);
         larp_tracy::plot!("submissions", d[3]);
         larp_tracy::plot!("submissions: preparing ms", d[4] / 1e3);
         larp_tracy::plot!("submissions: waiting for the card ms", d[5] / 1e3);
@@ -12688,7 +12688,7 @@ impl Meter {
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
-                making = crate::pipeline::making(),
+                making = crate::pipeline::being_made(),
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
