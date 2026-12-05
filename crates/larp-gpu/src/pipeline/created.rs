@@ -25,10 +25,13 @@
 //! those creations again, and the files are then to be deleted for a run
 //! to write anew.
 //!
-//! Three files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
+//! Four files beside the pipelines' blobs. [`FILE`]: [`TAG`], then each record
 //! behind its length. [`SHADERS_FILE`]: the containers the records name.
 //! [`QUADS_FILE`]: the keys of the pipelines a draw asked a quad mask
-//! variant of, which the title says only at the draw ([`note_quad`]). A
+//! variant of, which the title says only at the draw ([`note_quad`]).
+//! [`USED_FILE`]: the pipelines a draw or dispatch first asked for, in the
+//! order it did, and how long the first ask took, whose most expensive ones
+//! the next start makes ahead of the title's draws ([`expensive`]). A
 //! run appends what the files lack; creations are told apart by the key a
 //! title pipeline has across runs (`make::key_of`: the title's bytes can
 //! differ in their padding). The creating thread only puts its record
@@ -42,7 +45,9 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -58,6 +63,18 @@ const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
 /// The keys of the pipelines a draw asked a quad mask variant of, a line each.
 const QUADS_FILE: &str = "quad-pipelines.txt";
+/// The pipelines a draw or dispatch first asked for in a run, a line each:
+/// the key, its place among the run's first uses, the frame, and the
+/// milliseconds the first ask took to have its host pipeline. The header
+/// line is [`USED_HEAD`].
+const USED_FILE: &str = "used-pipelines.txt";
+const USED_HEAD: &str = "VICPUSED1";
+/// The most records the file keeps: the costliest first uses, the ones a
+/// start prewarms. Older cheap ones are dropped.
+const USED_KEEP: usize = 4096;
+/// First uses under this many milliseconds are not recorded: making one
+/// ahead of its draw would cost the start more than the draw waits for it.
+const USED_MIN_MS: u32 = 20;
 
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
@@ -185,6 +202,138 @@ pub(crate) fn note_quad(key: &str) {
     let noted = noted.get_or_insert_with(Noted::default);
     if noted.quads.insert(key.to_owned()) {
         noted.fresh_quads.push(key.to_owned());
+    }
+}
+
+/// A draw or dispatch's first use of a pipeline.
+#[derive(Clone, Copy)]
+struct FirstUse {
+    /// Its place among the run's first uses (0 first).
+    order: u32,
+    /// The title frame it was first asked in.
+    frame: u32,
+    /// The milliseconds the first ask took to have its host pipeline.
+    ms: u32,
+}
+
+/// This run's first uses, by key, until they are written
+/// ([`save_used`]); the ones on disk are merged in then.
+static USED: Mutex<Option<HashMap<String, FirstUse>>> = Mutex::new(None);
+static USED_ORDER: AtomicU64 = AtomicU64::new(0);
+static USED_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// A draw or dispatch first asked for the pipeline with `key` in `frame`,
+/// and had its host pipeline `took` later: kept for the next start's
+/// prewarm ([`expensive`]). A pipeline first asked more than once keeps
+/// the longest ask.
+pub(crate) fn note_used(key: &str, frame: u64, took: Duration) {
+    if super::blobs::dir().is_none() {
+        return;
+    }
+    let ms = u32::try_from(took.as_millis()).unwrap_or(u32::MAX);
+    if ms < USED_MIN_MS {
+        return;
+    }
+    let order = u32::try_from(USED_ORDER.fetch_add(1, Ordering::Relaxed)).unwrap_or(u32::MAX);
+    let frame = u32::try_from(frame).unwrap_or(u32::MAX);
+    let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
+    let used = used.get_or_insert_with(HashMap::new);
+    match used.get_mut(key) {
+        Some(first) if ms <= first.ms => {}
+        Some(first) => *first = FirstUse { order, frame, ms },
+        None => {
+            used.insert(key.to_owned(), FirstUse { order, frame, ms });
+        }
+    }
+    USED_DIRTY.store(true, Ordering::Relaxed);
+}
+
+/// Whether first uses wait to be written.
+pub(crate) fn used_waiting() -> bool {
+    USED_DIRTY.load(Ordering::Relaxed)
+}
+
+/// The first uses a file's text holds; a line that does not read (a kill
+/// cut the file short) is left out.
+fn parse_used(text: &str) -> HashMap<String, FirstUse> {
+    let mut map = HashMap::new();
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some(USED_HEAD) {
+        return map;
+    }
+    for line in lines {
+        let mut fields = line.split_whitespace();
+        let (Some(key), Some(order), Some(frame), Some(ms), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let (Ok(order), Ok(frame), Ok(ms)) = (order.parse(), frame.parse(), ms.parse()) else { continue };
+        map.insert(key.to_owned(), FirstUse { order, frame, ms });
+    }
+    map
+}
+
+/// `from`'s first uses into `into`, the longer ask of a pipeline in both.
+fn merge_used(into: &mut HashMap<String, FirstUse>, from: HashMap<String, FirstUse>) {
+    for (key, first) in from {
+        match into.get_mut(&key) {
+            Some(old) if first.ms <= old.ms => {}
+            Some(old) => *old = first,
+            None => {
+                into.insert(key, first);
+            }
+        }
+    }
+}
+
+/// The `limit` pipelines of earlier runs whose first use took longest, at
+/// least `min_ms`: made at this start and kept (`super::make::prewarm`).
+pub(crate) fn expensive(limit: usize, min_ms: u32) -> HashSet<String> {
+    let Some(dir) = super::blobs::dir() else { return HashSet::new() };
+    let mut used = {
+        let used = USED.lock().unwrap_or_else(|e| e.into_inner());
+        match used.as_ref() {
+            Some(used) => used.clone(),
+            None => parse_used(&std::fs::read_to_string(dir.join(USED_FILE)).unwrap_or_default()),
+        }
+    };
+    used.retain(|_, first| first.ms >= min_ms);
+    let mut by_cost: Vec<(String, FirstUse)> = used.into_iter().collect();
+    by_cost.sort_by(|a, b| b.1.ms.cmp(&a.1.ms).then(a.1.order.cmp(&b.1.order)));
+    by_cost.truncate(limit);
+    by_cost.into_iter().map(|(key, _)| key).collect()
+}
+
+/// Writes this run's first uses beside the ones already there, the
+/// costliest [`USED_KEEP`] kept, whole: a run killed while writing leaves
+/// the file before it. Called with the list's saves and at the end.
+pub(crate) fn save_used() {
+    let Some(dir) = super::blobs::dir() else { return };
+    if !USED_DIRTY.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let mut all = USED.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    merge_used(&mut all, parse_used(&std::fs::read_to_string(dir.join(USED_FILE)).unwrap_or_default()));
+    let mut kept: Vec<(String, FirstUse)> = all.into_iter().collect();
+    kept.sort_by(|a, b| b.1.ms.cmp(&a.1.ms).then(a.1.order.cmp(&b.1.order)));
+    kept.truncate(USED_KEEP);
+    let mut text = format!("{USED_HEAD}\n");
+    for (key, first) in kept {
+        text.push_str(&format!("{key} {} {} {}\n", first.order, first.frame, first.ms));
+    }
+    let path = dir.join(USED_FILE);
+    let tmp = path.with_extension("tmp");
+    match std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)) {
+        Ok(()) => {}
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            USED_DIRTY.store(true, Ordering::Relaxed);
+            tracing::warn!(error = %e, "pipeline uses: the first-use records are not written");
+        }
     }
 }
 
@@ -505,6 +654,25 @@ pub(crate) fn list() -> Vec<Listed> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_use_records_read_back_and_keep_the_longest_ask() {
+        let a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let text = format!("{USED_HEAD}\n{a} 0 12 900\n{b} 1 40 25\nnot a record\n");
+        let used = parse_used(&text);
+        assert_eq!(used.len(), 2);
+        assert_eq!(used[a].ms, 900);
+        assert_eq!(used[a].frame, 12);
+        assert_eq!(used[a].order, 0);
+        assert!(parse_used("VICOTHER\n").is_empty());
+        let mut merged = used;
+        merge_used(&mut merged, [(b.to_owned(), FirstUse { order: 9, frame: 1, ms: 50 })].into_iter().collect());
+        assert_eq!(merged[b].ms, 50);
+        assert_eq!(merged[b].order, 9);
+        merge_used(&mut merged, [(b.to_owned(), FirstUse { order: 10, frame: 2, ms: 10 })].into_iter().collect());
+        assert_eq!(merged[b].ms, 50);
+    }
 
     #[test]
     fn listed_shaders_share_live_creations_and_ignore_a_torn_last_record() {

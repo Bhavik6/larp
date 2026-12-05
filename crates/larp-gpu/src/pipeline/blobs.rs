@@ -325,14 +325,29 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
-        return true;
-    }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+/// Where the entry named `name` is.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// In the writer's queue: its file is not written yet.
+    Queued,
+    /// On disk at its full header's length (a damaged one is found when it
+    /// is read).
+    OnDisk,
+    /// Neither.
+    Missing,
 }
+
+fn entry(name: &str) -> Entry {
+    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
+        return Entry::Queued;
+    }
+    if entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64)) {
+        Entry::OnDisk
+    } else {
+        Entry::Missing
+    }
+}
+
 
 /// What [`read`] found for a pipeline.
 enum Found {
@@ -614,11 +629,21 @@ pub(crate) fn pipeline(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
     let key = key_now();
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
-        WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
-        remember(&key, name);
-        return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+    if WARMING.get().0 && kind != "compute" {
+        let where_is = entry(name);
+        if where_is != Entry::Missing {
+            WARMING.set((true, true));
+            PASSED_OVER.fetch_add(1, Relaxed);
+            // Remember the key only with the entry on disk: one still in the
+            // writer's queue may never be written (a run that ends first),
+            // and a name without its file is a pipeline a start skips but
+            // whose first draw must compile it (one cache had 10,664 such
+            // names of 102,420).
+            if where_is == Entry::OnDisk {
+                remember(&key, name);
+            }
+            return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
+        }
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
@@ -765,9 +790,11 @@ fn send(job: Job) -> bool {
                     }
                     Job::Created => {
                         save_created();
-                        // The names go out with the list (in a few calls after
-                        // the entries were written, and at the end).
+                        // The names and the first uses go out with the list
+                        // (in a few calls after the entries were written, and
+                        // at the end).
                         write_names();
+                        super::created::save_used();
                         say("a save of the list");
                     }
                 }
@@ -836,7 +863,11 @@ pub(crate) fn save_soon() {
         return;
     }
     let written = COUNTS.written.load(Relaxed);
-    if !super::created::waiting() && WRITTEN.load(Relaxed) == written && !names_waiting() {
+    if !super::created::waiting()
+        && WRITTEN.load(Relaxed) == written
+        && !names_waiting()
+        && !super::created::used_waiting()
+    {
         return;
     }
     LAST.store(now, Relaxed);
@@ -852,6 +883,7 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     write_names();
+    super::created::save_used();
     say("the end");
 }
 

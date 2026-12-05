@@ -28,6 +28,13 @@
 //! slowest to make again from a blob, a thread that dispatches with one not
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
+//!
+//! A graphics pipeline whose first use in an earlier run took long is made
+//! at this start and kept ([`prewarm`]): its first use moved from the
+//! start's hold to the frame that draws with it (L4B), and a world's first
+//! frame then waited 11.8 s for such makes, 0.3 to 0.8 s each on the
+//! title's thread (one run). A few dozen of the costliest are made beside
+//! the start's computes instead, which is a second or two there.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -146,7 +153,10 @@ impl Pending {
         // and released again, 102,687 in 43 to 47 s of the menu's hold
         // (two runs: 17 GB of blobs read). A draw asking for it
         // since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // A pipeline a first use of an earlier run waited long for
+        // ([`prewarm`]) is made here and kept: its first draw has it.
+        let prewarmed = prewarm().contains(&self.key);
+        let warming = !self.computes() && !prewarmed && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let (mut made, passed) = super::blobs::unless_on_disk(warming, host);
         if passed {
             let released = {
@@ -167,7 +177,7 @@ impl Pending {
             made = host();
         }
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || prewarmed || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -177,6 +187,9 @@ impl Pending {
             asked
         };
         if keep {
+            if prewarmed && made.is_some() {
+                PREWARMED.fetch_add(1, Ordering::Relaxed);
+            }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
             let _ = self.made.set(made);
@@ -305,6 +318,9 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 static KEPT_FOR_DRAWS: AtomicU64 = AtomicU64::new(0);
 static KEPT_COMPUTE: AtomicU64 = AtomicU64::new(0);
 static RELEASED: AtomicU64 = AtomicU64::new(0);
+/// Graphics pipelines of earlier runs' expensive first uses made at this
+/// start ([`prewarm`]).
+static PREWARMED: AtomicU64 = AtomicU64::new(0);
 
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -332,12 +348,15 @@ pub(crate) fn being_made() -> u64 {
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
+    let mut first_use = None;
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        first_use = Some(Instant::now());
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
@@ -354,7 +373,13 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             }
         }
     }
-    p.made.get()?.as_ref()
+    let made = p.made.get()?;
+    if let Some(started) = first_use {
+        // How long this run's first use took, for the next start's prewarm
+        // ([`prewarm`], `super::created::note_used`).
+        super::created::note_used(&p.key, frame, started.elapsed());
+    }
+    made.as_ref()
 }
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
@@ -916,7 +941,9 @@ fn queue(p: &Arc<Pending>) {
     // that: 12 workers busy for 211 s, 24.7 ms each, and 20 entries written.
     // Not so a compute pipeline: that one is kept from its making, and the
     // start is where it is made (the slowest to make again from a blob).
-    if !p.computes() && super::blobs::on_disk_by_key(&p.key) {
+    // And not so a pipeline a first use of an earlier run waited long for:
+    // that one is made here and kept ([`prewarm`]).
+    if !p.computes() && !prewarm().contains(&p.key) && super::blobs::on_disk_by_key(&p.key) {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -928,6 +955,37 @@ fn queue(p: &Arc<Pending>) {
 /// Pipelines not queued at their creation or from the list because their
 /// blob was on disk already ([`queue`]).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+/// The most first uses of earlier runs made ahead of this start's draws
+/// ([`prewarm`]).
+const PREWARM_LIMIT: usize = 128;
+/// First uses under this many milliseconds are left to their draw: they
+/// hold a frame for less than making them ahead of it would cost.
+const PREWARM_MIN_MS: u32 = 100;
+
+/// The pipelines whose first use in an earlier run took longest, made at
+/// this start and kept: their first draw would otherwise make them on the
+/// title's thread, where a world's first frame waited 11.8 s for a batch
+/// of them (one run). `LARP_PREWARM_PIPELINES=<n>` changes how many are
+/// made (128 by default, 0 none); the times are in `used-pipelines.txt`
+/// (`super::created::note_used`).
+fn prewarm() -> &'static HashSet<String> {
+    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+    KEYS.get_or_init(|| {
+        let limit = std::env::var("LARP_PREWARM_PIPELINES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(PREWARM_LIMIT);
+        let keys = super::created::expensive(limit, PREWARM_MIN_MS);
+        tracing::info!(
+            selected = keys.len(),
+            limit,
+            min_ms = PREWARM_MIN_MS,
+            "pipelines: the first uses of earlier runs that took longest are made at this start and kept"
+        );
+        keys
+    })
+}
 
 /// At the title's creation of a pipeline: the one with its key, queued for
 /// the workers. The first creation starts the listed ones ([`listed`]).
@@ -1455,6 +1513,8 @@ fn say_start_counts() {
             refused,
             passed_over = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
             skipped_blob_on_disk = SKIPPED.load(Ordering::Relaxed),
+            prewarm_selected = prewarm().len(),
+            prewarmed = PREWARMED.load(Ordering::Relaxed),
             translations_cached = cached,
             translations_made = translated,
             "pipelines: the start's batch is made (created with their blob and made without one, by \
