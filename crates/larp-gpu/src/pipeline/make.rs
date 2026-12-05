@@ -318,6 +318,14 @@ pub(crate) fn waiting() -> u64 {
     WAITING.load(Ordering::Relaxed)
 }
 
+/// Pipelines being made now: by the workers and by the title's threads.
+/// The frame line said [`waiting`] here, which is the queue's length: it
+/// read "46522 being made" at the world's first frame, when what was being
+/// made was a handful and the rest were only queued.
+pub(crate) fn being_made() -> u64 {
+    making_now()
+}
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
@@ -487,10 +495,12 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let started = Instant::now();
-    if claim(p) {
-        let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
-        make_here(p);
+    if let Some(turn) = claim(p) {
+        make_here_bounded(p, frame, turn);
     } else {
+        // No turn here, or a worker has it already: it goes to the front of
+        // the workers' queue, which makes it beside the title's threads.
+        bump(p);
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
         let (lock, done) = &DONE;
         let mut held = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -680,16 +690,22 @@ fn bump(p: &Arc<Pending>) {
 ///   past the frame's wait ([`wait_lasting`]).
 ///
 /// Takes `p` from the queue for the calling thread to make, if it is queued
-/// and no worker has taken it ([`Queue::pop`] passes it over then); whether
-/// it did.
-fn claim(p: &Pending) -> bool {
+/// and no worker has taken it ([`Queue::pop`] passes it over then) and there
+/// is a [`Turn`] to make it in; the turn.
+///
+/// With no turn free the pipeline is left queued, for the workers: it is not
+/// claimed and then waited for, which would make the frame wait its turn
+/// behind the two the title's threads are making instead of having all the
+/// workers on it.
+fn claim(p: &Pending) -> Option<Turn> {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
     if state != QUEUED && state != REQUESTED {
-        return false;
+        return None;
     }
+    let turn = take_turn()?;
     p.queue_state.store(MAKING, Ordering::Relaxed);
-    true
+    Some(turn)
 }
 
 /// Makes `p` on this thread ([`claim`]ed): counted as a worker counts it,
@@ -702,6 +718,64 @@ fn make_here(p: &Pending) {
     HERE_NOW.fetch_sub(1, Ordering::Relaxed);
     MADE_HERE.fetch_add(1, Ordering::Relaxed);
     finished();
+}
+
+/// [`make_here`] with the [`Turn`] [`claim`] took: what a title thread does
+/// with a pipeline it claimed and makes itself. The turn goes with the
+/// making, whichever way it went.
+fn make_here_bounded(p: &Pending, frame: u64, turn: Turn) {
+    let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
+    make_here(p);
+    drop(turn);
+}
+
+/// Title threads making a pipeline now, their turns at it ([`take_turn`]).
+static HERE_TAKING: AtomicU64 = AtomicU64::new(0);
+
+/// How many title threads make a pipeline at once: two.
+///
+/// Every title thread that comes to a draw with no host pipeline makes it
+/// itself ([`claim`]): the title's five recording threads, its render and
+/// submit threads. At the world's first frame they all came to such a draw
+/// together and each began a compile on its own thread, so every one of them
+/// stood in the driver for seconds while the frame that needed all of them
+/// waited: its presents came 600 ms to 3 s apart (`times between presents`,
+/// 99th percentile 637.8 ms, longest 3055.1) and `stalls.log` named six and
+/// seven threads at once in `PipelineMake` (frames 18934 and 19689).
+///
+/// Past two, a pipeline is not claimed here at all: [`claim`] leaves it
+/// queued and its draw waits for a worker ([`wait_for`] `bump`s it to the
+/// front first), so the work still runs in parallel — beside the title's
+/// threads rather than among them, and at below-normal priority as the
+/// workers are. Two is what one cold run found a compute pipeline needs
+/// ("one pipeline was made at a time ... one or two in flight, 7 of the 8
+/// workers idle") and leaves the title the processors its recording threads
+/// run on.
+const HERE_AT_ONCE: u64 = 2;
+
+/// This thread's turn at making a pipeline, kept until it is dropped.
+struct Turn;
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        HERE_TAKING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A place among the [`HERE_AT_ONCE`] title threads making pipelines now, or
+/// `None` when they are all taken. It never waits: a thread that finds none
+/// leaves the pipeline to the workers, which are not held back here.
+fn take_turn() -> Option<Turn> {
+    let mut now = HERE_TAKING.load(Ordering::Relaxed);
+    loop {
+        if now >= HERE_AT_ONCE {
+            return None;
+        }
+        match HERE_TAKING.compare_exchange_weak(now, now + 1, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return Some(Turn),
+            Err(found) => now = found,
+        }
+    }
 }
 
 /// Pipelines made by the title's threads that waited for them ([`claim`]).
@@ -761,8 +835,8 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         return;
     }
     let started = Instant::now();
-    if !p.computes() && claim(p) {
-        make_here(p);
+    if let Some(turn) = (!p.computes()).then(|| claim(p)).flatten() {
+        make_here_bounded(p, frame, turn);
     } else {
         bump(p);
         until_made(p, left);
@@ -1098,7 +1172,7 @@ fn run_with_frame_budget(
     );
 }
 
-fn wait(p: &Pending, frame: u64) {
+fn wait(p: &Arc<Pending>, frame: u64) {
     let _zone = larp_tracy::zone!("pipeline: wait in the frame's budget");
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
@@ -1106,9 +1180,10 @@ fn wait(p: &Pending, frame: u64) {
     run_with_frame_budget(&SPENT, WAIT_BUDGET, frame, |left| {
         // (A graphics pipeline takes a driver well under the budget mostly;
         // one made here can take longer, and the frame's budget is spent then.)
-        if !p.computes() && claim(p) {
-            make_here(p);
+        if let Some(turn) = (!p.computes()).then(|| claim(p)).flatten() {
+            make_here_bounded(p, frame, turn);
         } else {
+            bump(p);
             until_made(p, left);
         }
     });
@@ -1116,7 +1191,7 @@ fn wait(p: &Pending, frame: u64) {
 
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
-fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+fn wait_budgeted(p: &Arc<Pending>, frame: u64, budget: Duration) {
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
