@@ -29,12 +29,21 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 //!
-//! A graphics pipeline whose first use in an earlier run took long is made
-//! at this start and kept ([`prewarm`]): its first use moved from the
+//! A graphics pipeline whose first use in an earlier run took long can be
+//! made at this start and kept ([`prewarm`]): its first use moves from the
 //! start's hold to the frame that draws with it (L4B), and a world's first
 //! frame then waited 11.8 s for such makes, 0.3 to 0.8 s each on the
-//! title's thread (one run). A few dozen of the costliest are made beside
-//! the start's computes instead, which is a second or two there.
+//! title's thread (one run). **Off by default since L5A**: a run with 512
+//! of them kept showed black textures where runs with none showed none,
+//! and what a kept set adds over L4B is memory held for the whole run
+//! (the top 512 blobs are 91 MB, and a kept pipeline holds its driver
+//! code and its stages' translated shaders too) for pipelines no draw may
+//! ask for. It is also the only path that keeps a graphics pipeline
+//! nothing has asked for. `LARP_PREWARM_PIPELINES=<n>` turns it on for an
+//! experiment. One is made at the title's creation of it in this run, or
+//! where the list has no blob for it (made at the start in any case);
+//! never merely because the list names it and its blob is on disk, so a
+//! key an earlier run used and this one never creates is not made.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -928,8 +937,9 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`).
-fn queue(p: &Arc<Pending>) {
+/// shaders is skipped (`LARP_SKIP_PIPELINES`). `title`: the title created
+/// it in this run ([`created`]), not the list of earlier runs ([`listed`]).
+fn queue(p: &Arc<Pending>, title: bool) {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
         return;
@@ -941,9 +951,15 @@ fn queue(p: &Arc<Pending>) {
     // that: 12 workers busy for 211 s, 24.7 ms each, and 20 entries written.
     // Not so a compute pipeline: that one is kept from its making, and the
     // start is where it is made (the slowest to make again from a blob).
-    // And not so a pipeline a first use of an earlier run waited long for:
-    // that one is made here and kept ([`prewarm`]).
-    if !p.computes() && !prewarm().contains(&p.key) && super::blobs::on_disk_by_key(&p.key) {
+    //
+    // A pipeline whose first use of an earlier run took long is made here
+    // and kept ([`prewarm`]), but only at the title's own creation of it,
+    // or where it has no blob to be made for at the start (made anyway):
+    // the list's reader would otherwise make and keep one for every such
+    // key it names, including keys this run never creates, and keeping a
+    // graphics pipeline nothing has asked for is what L5A turned off.
+    let prewarmed = title && prewarm().contains(&p.key);
+    if !prewarmed && !p.computes() && super::blobs::on_disk_by_key(&p.key) {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -957,8 +973,10 @@ fn queue(p: &Arc<Pending>) {
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 /// The most first uses of earlier runs made ahead of this start's draws
-/// ([`prewarm`]).
-const PREWARM_LIMIT: usize = 128;
+/// ([`prewarm`]). Off since L5A: keeping graphics pipelines no draw has
+/// asked for cost memory for the whole run, and the runs that kept them
+/// showed rendering faults the runs that kept none did not.
+const PREWARM_LIMIT: usize = 0;
 /// First uses under this many milliseconds are left to their draw: they
 /// hold a frame for less than making them ahead of it would cost.
 const PREWARM_MIN_MS: u32 = 100;
@@ -966,9 +984,10 @@ const PREWARM_MIN_MS: u32 = 100;
 /// The pipelines whose first use in an earlier run took longest, made at
 /// this start and kept: their first draw would otherwise make them on the
 /// title's thread, where a world's first frame waited 11.8 s for a batch
-/// of them (one run). `LARP_PREWARM_PIPELINES=<n>` changes how many are
-/// made (128 by default, 0 none); the times are in `used-pipelines.txt`
-/// (`super::created::note_used`).
+/// of them (one run). `LARP_PREWARM_PIPELINES=<n>` turns it on for `n` of
+/// them (none by default, [`PREWARM_LIMIT`]); the times are in
+/// `used-pipelines.txt` (`super::created::note_used`). Only a pipeline the
+/// title creates in this run is made ([`queue`]).
 fn prewarm() -> &'static HashSet<String> {
     static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
     KEYS.get_or_init(|| {
@@ -981,7 +1000,10 @@ fn prewarm() -> &'static HashSet<String> {
             selected = keys.len(),
             limit,
             min_ms = PREWARM_MIN_MS,
-            "pipelines: the first uses of earlier runs that took longest are made at this start and kept"
+            off = limit == 0,
+            "pipelines: the first uses of earlier runs that took longest are made at this start and kept (off \
+             unless LARP_PREWARM_PIPELINES names a count; this count is taken before the list is read, the \
+             line after the list is read says what was made and kept)"
         );
         keys
     })
@@ -994,7 +1016,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p);
+    queue(&p, true);
     p
 }
 
@@ -1030,10 +1052,10 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p);
+            queue(&p, false);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)));
+                queue(&shared(Pending::quad_of(&p)), false);
                 variants += 1;
             }
         }
@@ -1156,7 +1178,19 @@ fn progress() {
                         preload_done(made);
                     }
                     say_start_counts();
-                    tracing::info!(made, "pipelines: every queued one is made, the title gets its input");
+                    // Said here, after the list has been read and worked
+                    // through: the start's line is taken before the list's
+                    // reader has queued any of it, and its prewarm counts
+                    // were read there as zero in every run.
+                    tracing::info!(
+                        made,
+                        prewarm_selected = prewarm().len(),
+                        prewarmed = PREWARMED.load(Ordering::Relaxed),
+                        kept_for_draws = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
+                        released = RELEASED.load(Ordering::Relaxed),
+                        "pipelines: every queued one is made, the title gets its input"
+                    );
                 }
                 if !HOLD.load(Ordering::Relaxed) {
                     batch_from = FINISHED.load(Ordering::Relaxed);

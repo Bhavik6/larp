@@ -293,6 +293,10 @@ fn merge_used(into: &mut HashMap<String, FirstUse>, from: HashMap<String, FirstU
 /// The `limit` pipelines of earlier runs whose first use took longest, at
 /// least `min_ms`: made at this start and kept (`super::make::prewarm`).
 pub(crate) fn expensive(limit: usize, min_ms: u32) -> HashSet<String> {
+    // None selected (the default since L5A): nothing to read for.
+    if limit == 0 {
+        return HashSet::new();
+    }
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
     let mut used = {
         let used = USED.lock().unwrap_or_else(|e| e.into_inner());
