@@ -134,6 +134,31 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
+#[cfg(test)]
+pub(crate) fn test_view_heap() -> Box<Heap> {
+    Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        start: 0,
+        memory: None,
+        host: Default::default(),
+        pending: Default::default(),
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_mirrored_view_heap() -> Box<Heap> {
+    let mut heap = test_view_heap();
+    let size = u64::from(heap.desc.count) * u64::from(increment(VIEWS_KIND).unwrap());
+    let memory = Memory::zeroed(size, 64).expect("test guest descriptor memory");
+    heap.start = memory.address();
+    heap.memory = Some(memory);
+    let start = heap.start;
+    let at = std::ptr::from_ref(heap.as_ref()) as usize;
+    shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+    heap
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
