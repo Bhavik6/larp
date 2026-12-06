@@ -7195,10 +7195,24 @@ impl Host {
         drop(ops);
         for (handle, _) in shows {
             let slots = crate::texevents::slots_showing(handle);
-            crate::mips::remade(slots.len() as u64);
+            // A list of a submission before the copies may still run and
+            // pick a slot by its index: it must not find the new texture
+            // there before its copies have run (the guard
+            // `crate::texevents` `hold` takes for the title's own writes).
+            // What it cannot be made safely is left for the first
+            // submission after them (`crate::descriptor` `remake_later`);
+            // the slot keeps showing the texture the handle showed.
+            let copied_before = crate::texevents::shown_copy_before(handle);
+            let mut made = 0;
             for slot in slots {
-                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                if crate::descriptor::remake_can_go(copied_before) {
+                    crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                    made += 1;
+                } else {
+                    crate::descriptor::remake_later(slot);
+                }
             }
+            crate::mips::remade(made);
         }
     }
 

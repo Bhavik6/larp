@@ -276,6 +276,47 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     }
 }
 
+/// Slots a drain's exchange of a mip handle's texture (`crate::host`
+/// `Host::mips_send`) left for a later submission: the texture the slot is
+/// to show had its copies sent in the submission just executed, and a list
+/// of an earlier one may still run, reading the slot by its index
+/// ([`crate::texevents::shown_copy_before`]).
+static REMAKE_LATER: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a remake a drain left can go now: the texture's copies run
+/// before every list that can read the slot. A slot showing nothing of the
+/// registry is made again as before: nothing a list reads changes.
+pub(crate) fn remake_can_go(copied: Option<bool>) -> bool {
+    copied != Some(false)
+}
+
+/// A drain leaves the remake of the slot at `handle` to a later submission
+/// ([`remake_can_go`] was false): [`remake_left`] makes it once the
+/// texture's copies are visible to every list that can read the slot. The
+/// slot keeps showing the texture it showed (the handle's before the
+/// exchange): valid, resident data, where making it now could hand a
+/// running list a texture whose copies have not run (black).
+pub(crate) fn remake_later(handle: u64) {
+    let mut later = REMAKE_LATER.lock().unwrap_or_else(|e| e.into_inner());
+    if !later.contains(&handle) {
+        later.push(handle);
+    }
+}
+
+/// Remakes the slots a drain left ([`remake_later`]) whose texture's copies
+/// now run before every list that can read them. Called before a submission
+/// ([`make_waiting`]): a slot is read when a list runs.
+fn remake_left() {
+    let waiting = std::mem::take(&mut *REMAKE_LATER.lock().unwrap_or_else(|e| e.into_inner()));
+    for handle in waiting {
+        if remake_can_go(crate::texevents::shown_copy_before(handle)) {
+            remake(handle, host::By::Drain);
+        } else {
+            remake_later(handle);
+        }
+    }
+}
+
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
@@ -1025,6 +1066,9 @@ pub(crate) fn make_waiting() {
             }
         }
     }
+    // The slot remakes a drain left until their textures' copies ran before
+    // every list that can read them ([`remake_later`]).
+    remake_left();
 }
 
 fn record(handle: u64, view: View) {
@@ -1720,3 +1764,28 @@ static FUNCTIONS: Table<24> = {
     f[10] = start as *const (); // 0x50 GPU
     Table(f)
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_remake_left_for_a_list_in_flight_goes_once_the_copies_are_visible() {
+        // A drain that exchanges a mip handle's texture may not hand the new
+        // texture to a slot while a list of an earlier submission can still
+        // read it by its index: the copies run in the submission just sent.
+        assert!(!remake_can_go(Some(false)));
+        assert!(remake_can_go(Some(true)));
+        // A slot showing nothing of the registry: made again as before.
+        assert!(remake_can_go(None));
+    }
+
+    #[test]
+    fn remake_left_lets_go_of_a_slot_whose_heap_is_gone() {
+        // A slot of a heap the title released waits no longer: no list can
+        // read it, and keeping it would hold the list for ever.
+        remake_later(0x1234_5678);
+        remake_left();
+        assert!(REMAKE_LATER.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+}

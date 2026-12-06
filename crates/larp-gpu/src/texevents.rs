@@ -2187,6 +2187,20 @@ pub(crate) fn due() -> Vec<u64> {
     due
 }
 
+/// Whether the texture of the registry's entry at `handle` has had its
+/// first copy sent ahead of every list that can read a slot showing it now
+/// ([`Hosted::copied_before_any_reader`]): `None` for a slot with no entry
+/// of ours. A drain that exchanges a mip handle's texture asks this before
+/// it makes the handle's slots again (`Host::mips_send`): while a list of
+/// an earlier submission may still run, one that picks the slot by index
+/// would read the new texture before its copies have run.
+pub(crate) fn shown_copy_before(handle: u64) -> Option<bool> {
+    with_registry(|r| {
+        let address = r.by_handle.get(&handle)?.address;
+        Some(r.entries.get(&address)?.hosted.copied_before_any_reader())
+    })
+}
+
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
