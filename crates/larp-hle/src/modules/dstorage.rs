@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -907,6 +906,32 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     hr
 }
 
+// Per-worker buffers, reused across requests: a source being read, the
+// intermediate an inflate produces before BCPack, and a decode beside the
+// store when it is checked. A worker runs one request at a time, so these
+// never overlap within a worker.
+thread_local! {
+    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static CHECK_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<T>(
+    scratch: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    len: usize,
+    f: impl FnOnce(&mut [u8]) -> T,
+) -> T {
+    scratch.with_borrow_mut(|buf| {
+        if buf.len() < len {
+            buf.resize(len, 0);
+        }
+        f(&mut buf[..len])
+    })
+}
+
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
@@ -947,15 +972,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // at the failed request (runs amd-C and amd-C2, seconds after the
         // world's first frame). It is read beside and copied in: our copy
         // faults into the guard like the title's own writes.
-        let bounce = options & MEMORY_SOURCE == 0;
+        if options & MEMORY_SOURCE == 0 {
+            return with_scratch(&SOURCE_SCRATCH, size, |data| {
+                read_into(request, data).map_err(|hr| fail(hr, "reading the plain source"))?;
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(data);
+                        Ok(size)
+                    })
+                })
+                .map(|()| Served::Plain)
+                .map_err(|hr| fail(hr, "copying"))
+            });
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if !bounce {
-                    return read_into(request, out).map(|()| size);
-                }
-                let mut data = vec![0; size];
-                read_into(request, &mut data)?;
-                out.copy_from_slice(&data);
+                read_into(request, out)?;
                 Ok(size)
             })
         })
@@ -970,11 +1002,13 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
-            let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+            with_scratch(&CHECK_SCRATCH, size, |decoded| {
+                let n = unpacked_source(request, bc, |source| {
+                    unpack(request, bc, tables, source, decoded)
+                })
                 .ok();
-            wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+                wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+            });
         }
         let n = bytes.len().min(size);
         stats::timed(Phase::Write, || {
@@ -985,15 +1019,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+    unpacked_source(request, bc, |source| {
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -1023,15 +1058,21 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source<T>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
+) -> Result<T, HRESULT> {
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        let inter_size = request.intermediate_size as usize;
+        return with_scratch(&INTERMEDIATE_SCRATCH, inter_size, |packed| {
+            let n = read_source(request, |source| {
+                inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))
+            })?;
+            f(&packed[..n])
+        });
     }
-    Ok(source)
+    read_source(request, f)
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1121,18 +1162,27 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let _zone = larp_tracy::zone!("dstorage: read the source");
+/// file into a per-worker scratch buffer.
+fn read_source<T>(
+    request: &Request,
+    f: impl FnOnce(&[u8]) -> Result<T, HRESULT>,
+) -> Result<T, HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
-        // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        let bytes = {
+            let _zone = larp_tracy::zone!("dstorage: read the source");
+            // SAFETY: the title's source holds `size` bytes until completion.
+            unsafe { std::slice::from_raw_parts(request.source.cast(), size) }
+        };
+        return f(bytes);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    with_scratch(&SOURCE_SCRATCH, size, |bytes| {
+        {
+            let _zone = larp_tracy::zone!("dstorage: read the source");
+            read_into(request, bytes).map_err(|hr| fail(request, hr, "reading the source"))?;
+        }
+        f(bytes)
+    })
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
