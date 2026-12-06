@@ -40,10 +40,11 @@
 //! code and its stages' translated shaders too) for pipelines no draw may
 //! ask for. It is also the only path that keeps a graphics pipeline
 //! nothing has asked for. `LARP_PREWARM_PIPELINES=<n>` turns it on for an
-//! experiment. One is made at the title's creation of it in this run, or
-//! where the list has no blob for it (made at the start in any case);
-//! never merely because the list names it and its blob is on disk, so a
-//! key an earlier run used and this one never creates is not made.
+//! experiment. One is made when the list of earlier runs names it or when
+//! the title creates it in this run: the list is where a start hears of the
+//! pipelines a world creates only as it loads, and such a creation is
+//! followed too closely by its first draw for the making to move off that
+//! frame (M4A: one waited 2105 ms there, every thread idle).
 
 use std::collections::{HashSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -951,9 +952,8 @@ pub(crate) fn shared(p: Pending) -> Arc<Pending> {
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
-/// shaders is skipped (`LARP_SKIP_PIPELINES`). `title`: the title created
-/// it in this run ([`created`]), not the list of earlier runs ([`listed`]).
-fn queue(p: &Arc<Pending>, title: bool) {
+/// shaders is skipped (`LARP_SKIP_PIPELINES`).
+fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it.
     if p.warmed.load(Ordering::Relaxed) {
         return;
@@ -967,13 +967,17 @@ fn queue(p: &Arc<Pending>, title: bool) {
     // start is where it is made (the slowest to make again from a blob).
     //
     // A pipeline whose first use of an earlier run took long is made here
-    // and kept ([`prewarm`]), but only at the title's own creation of it,
-    // or where it has no blob to be made for at the start (made anyway):
-    // the list's reader would otherwise make and keep one for every such
-    // key it names, including keys this run never creates, and keeping a
-    // graphics pipeline nothing has asked for is what L5A turned off.
-    let prewarmed = title && prewarm().contains(&p.key);
-    if !prewarmed && !p.computes() && super::blobs::on_disk_by_key(&p.key) {
+    // and kept ([`prewarm`]), whether the list of earlier runs names it or
+    // the title creates it in this run. The list's reader is the only place
+    // a start hears of one the title creates when its world loads, and such
+    // a creation is followed by its first draw too closely for the making
+    // to move off that frame: one run's world waited 2105 ms in
+    // `PipelineMake` with every thread idle (M4A). The selection is only
+    // the keys an earlier run measured as expensive, bounded by
+    // `LARP_PREWARM_PIPELINES` (345 of the list's 88,723 here), not the
+    // whole list L5A's note about kept pipelines was about.
+    let prewarmed = prewarm().contains(&p.key);
+    if skipped_with_blob(prewarmed, p.computes(), super::blobs::on_disk_by_key(&p.key)) {
         SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
@@ -986,14 +990,28 @@ fn queue(p: &Arc<Pending>, title: bool) {
 /// blob was on disk already ([`queue`]).
 static SKIPPED: AtomicU64 = AtomicU64::new(0);
 
+/// Whether a pipeline is left out of the queue for having its blob on disk:
+/// a graphics pipeline made now would be made for that blob alone and let go
+/// again, and its first draw makes it from the blob. Not one an earlier run
+/// measured as expensive ([`prewarm`]): that one is made and kept at this
+/// start, from the list or from the title's own creation, so its first draw
+/// does not make it on the title's thread.
+fn skipped_with_blob(prewarmed: bool, computes: bool, on_disk: bool) -> bool {
+    !prewarmed && !computes && on_disk
+}
+
 /// The most first uses of earlier runs made ahead of this start's draws
 /// ([`prewarm`]). Off since L5A: keeping graphics pipelines no draw has
 /// asked for cost memory for the whole run, and the runs that kept them
 /// showed rendering faults the runs that kept none did not.
 const PREWARM_LIMIT: usize = 0;
 /// First uses under this many milliseconds are left to their draw: they
-/// hold a frame for less than making them ahead of it would cost.
-const PREWARM_MIN_MS: u32 = 100;
+/// hold a frame for less than making them ahead of it would cost. Low
+/// enough that a burst of them is covered as a batch: the world's first
+/// frames make dozens of pipelines whose single costs are under a tenth of
+/// a second each (M4A), and `LARP_PREWARM_PIPELINES` bounds how many are
+/// taken (`expensive` keeps the costliest `limit` at or over this).
+const PREWARM_MIN_MS: u32 = 50;
 
 /// The pipelines whose first use in an earlier run took longest, made at
 /// this start and kept: their first draw would otherwise make them on the
@@ -1030,7 +1048,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     LISTED.call_once(listed);
     CREATED[usize::from(p.computes())].fetch_add(1, Ordering::Relaxed);
     let p = shared(p);
-    queue(&p, true);
+    queue(&p);
     p
 }
 
@@ -1066,10 +1084,10 @@ fn listed() {
                 continue;
             };
             let p = shared(Pending::new(shaders, listed.graphics()));
-            queue(&p, false);
+            queue(&p);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
-                queue(&shared(Pending::quad_of(&p)), false);
+                queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
         }
@@ -1636,6 +1654,19 @@ fn preload_done(made: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prewarmed_pipeline_is_made_even_with_its_blob_on_disk() {
+        // M4A: the list of earlier runs names the expensive first uses, and
+        // every one of them has its blob on disk (an earlier run wrote it).
+        // Skipping them for that left 329 of 345 selected to be made by the
+        // draw that first used them, where one waited 2105 ms.
+        assert!(!skipped_with_blob(true, false, true));
+        assert!(skipped_with_blob(false, false, true));
+        // Compute pipelines and those with no blob were never skipped.
+        assert!(!skipped_with_blob(false, true, true));
+        assert!(!skipped_with_blob(false, false, false));
+    }
 
     #[test]
     fn parse_wait_budget_handles_opt_in_values() {
