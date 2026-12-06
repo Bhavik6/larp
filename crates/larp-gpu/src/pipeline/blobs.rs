@@ -299,6 +299,16 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+/// The blob an entry's bytes hold, if they are whole: [`TAG`], the blob's
+/// length and the first 16 bytes of its hash matching.
+fn entry_blob(bytes: &[u8]) -> Option<&[u8]> {
+    (bytes.len() >= HEADER
+        && &bytes[..8] == TAG
+        && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
+        && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16])
+        .then(|| &bytes[HEADER..])
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
@@ -371,13 +381,10 @@ fn read(name: &str) -> Found {
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => {
-            let whole = bytes.len() >= HEADER
-                && &bytes[..8] == TAG
-                && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
-                && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
-        }
+        Ok(bytes) => match entry_blob(&bytes) {
+            Some(blob) => Found::Blob(Arc::from(blob)),
+            None => Found::Damaged,
+        },
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -949,6 +956,26 @@ pub(crate) fn report() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_entry_holds_its_blob_only_when_whole() {
+        let blob = b"a cached pipeline's blob";
+        let mut entry = header(blob).to_vec();
+        entry.extend_from_slice(blob);
+        assert_eq!(entry_blob(&entry), Some(&blob[..]));
+        // A header alone, a byte missing or extra, another tag, a changed blob.
+        assert!(entry_blob(&entry[..HEADER]).is_none());
+        assert!(entry_blob(&entry[..entry.len() - 1]).is_none());
+        let mut longer = entry.clone();
+        longer.push(0);
+        assert!(entry_blob(&longer).is_none());
+        let mut other = entry.clone();
+        other[0] = b'X';
+        assert!(entry_blob(&other).is_none());
+        let mut damaged = entry;
+        damaged[HEADER + 3] ^= 0x40;
+        assert!(entry_blob(&damaged).is_none());
+    }
 
     #[test]
     fn names_read_back_and_a_torn_record_is_left_out() {
