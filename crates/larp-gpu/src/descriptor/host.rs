@@ -2345,6 +2345,21 @@ fn element_size(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC) -> u64 {
     }
 }
 
+/// The byte offset in its host copy at which a typed view's first element
+/// begins (`offset` bytes into the copy, `first` elements on, `element`
+/// bytes an element), and how many of its `count` elements lie inside the
+/// copy's `width` bytes: what a byte-offset view needs. `None` when no whole
+/// element of it lies inside the copy (the view then reads nothing).
+fn byte_window(offset: u64, first: u64, count: u32, element: u64, width: u64) -> Option<(u64, u32)> {
+    let start = offset.checked_add(first.checked_mul(element)?)?;
+    if element == 0 || start >= width {
+        return None;
+    }
+    let room = (width - start) / element;
+    let count = u64::from(count).min(room).min(u64::from(u32::MAX)) as u32;
+    (count > 0).then_some((start, count))
+}
+
 /// The title memory a buffer shader or unordered access view reads: its
 /// address and length.
 pub(crate) fn buffer_range(view: &View) -> Option<(u64, u64)> {
@@ -2886,13 +2901,55 @@ fn buffer_srv_on(
         crate::nullviews::BUFFER_MADE[crate::nullviews::MADE_AS_FLOAT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let element = element_size(&desc);
+    let host = host()?;
+    let copy_width = shadow.host_shape().0;
+    // The title's elements as its descriptor gives them (the view below moves
+    // them to its host copy's).
+    // SAFETY: a buffer view's union member.
+    let (title_first, title_count) = {
+        let b = unsafe { desc.Anonymous.Buffer };
+        (b.FirstElement, b.NumElements)
+    };
+    // A typed view the console begins at any dword: its first element lies
+    // `offset` bytes into the copy, and, its element size not dividing that,
+    // no `FirstElement` of the copy's own buffer reaches it. A byte-offset
+    // view takes the title's bytes there exactly (its format, count and data
+    // unchanged), where the device has one; refused, the copy's element grid
+    // below answers as before.
+    if window.is_none()
+        && element > 0
+        && offset % element != 0
+        && crate::byteviews::supported(&host.device)
+        && let Some((byte_at, count)) =
+            byte_window(offset, u64::from(title_first), title_count, element, copy_width)
+        && buffer_view_ok(desc.Format, 0, count, 0, false, copy_width - byte_at)
+    {
+        let mut by_bytes = desc;
+        by_bytes.Anonymous.Buffer.NumElements = count;
+        // The console has no component mapping; the host's byte-offset view
+        // wants one it knows.
+        if by_bytes.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
+            by_bytes.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        }
+        if crate::byteviews::srv_at(&host.device, &shadow.buffer, &by_bytes, byte_at, element, at) {
+            #[cfg(feature = "diagnostics")]
+            made_how(
+                false,
+                title_format,
+                (structured.FirstElement, structured.NumElements, structured.StructureByteStride, title_raw),
+                None,
+                offset,
+            );
+            return Some((None, 0));
+        }
+    }
+    // The host buffer the view is made on: the copy; for a typed view not on
+    // an element of it, a buffer of the same bytes on the element's grid
+    // where the copy has one (`Shadow::on_element`: title memory in place, the
+    // fed heap), with its bytes.
+    let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    // The host buffer the view is made on: the copy, or for a typed view
-    // not on an element of it, a buffer of the same bytes on the element's
-    // grid where the copy has one (`Shadow::on_element`: title memory in
-    // place, the fed heap), with its bytes.
-    let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
         let mut start = offset;
         if element == 0 || offset % element != 0 {
@@ -2923,7 +2980,7 @@ fn buffer_srv_on(
         }
         buffer.FirstElement += start / element;
     }
-    let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
+    let width = on_grid.as_ref().map_or(copy_width, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
     buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
@@ -2948,7 +3005,6 @@ fn buffer_srv_on(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.
     let bytes = match () {
@@ -3976,6 +4032,26 @@ mod tests {
         let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
         assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+    }
+
+    /// A typed view off its host copy's element grid: its first element's
+    /// exact byte, and the count of whole elements the copy holds from there
+    /// (12-byte elements, the gameplay log's offsets).
+    #[test]
+    fn an_off_grid_typed_view_gets_its_exact_byte_and_the_rest_of_its_elements() {
+        assert_eq!(byte_window(20_960, 0, 4, 12, 1 << 20), Some((20_960, 4)));
+        assert_eq!(byte_window(20_960, 0, 4, 12, 20_960 + 8), None, "no whole element");
+        assert_eq!(byte_window(20_960, 0, 4, 12, 20_960 + 30), Some((20_960, 2)));
+        assert_eq!(byte_window(11_888, 0, 1, 12, 11_888 + 12), Some((11_888, 1)));
+        assert_eq!(byte_window(11_888, 0, 1, 12, 11_888 + 11), None);
+        // A `FirstElement` moves the view on in elements, not bytes.
+        assert_eq!(byte_window(100, 3, 5, 12, 1_000), Some((136, 5)));
+        assert_eq!(byte_window(100, 3, 0, 12, 1_000), None, "no elements asked for");
+        // No element, no element size, no copy, and no overflow.
+        assert_eq!(byte_window(0, 0, 1, 0, 1_000), None);
+        assert_eq!(byte_window(1_000, 0, 1, 12, 1_000), None, "starts at the end");
+        assert_eq!(byte_window(u64::MAX - 4, 0, 1, 12, u64::MAX), None);
+        assert_eq!(byte_window(0, u64::MAX, 1, 12, u64::MAX), None);
     }
 
     #[test]
