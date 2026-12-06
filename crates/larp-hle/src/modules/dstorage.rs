@@ -503,6 +503,16 @@ fn work(scheduler: &'static Scheduler) {
         drop(lanes);
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref());
+        // A read that went into one of our own transient buffers holds no
+        // title memory: free its staging before the detile and copy below
+        // (which can queue work), so another worker starts sooner.
+        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+            let mut lanes = scheduler.lock();
+            lanes.release_staging(&mut job);
+            if std::mem::take(&mut lanes.starved) {
+                scheduler.work.notify_all();
+            }
+        }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
         // queued here, before the status entry after it is written
@@ -525,22 +535,34 @@ fn work(scheduler: &'static Scheduler) {
 impl Lanes {
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
+    /// has room for it (or nothing else holds any). A lane whose front read
+    /// does not fit is passed over for one whose read does: a large request
+    /// must not hold up a small one queued behind another queue.
     fn start(&mut self) -> Option<Job> {
-        let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
-        let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
-        let (_, _, id) = busy()
-            .filter(|(_, l)| l.class == class)
-            .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
-            .min()?;
-        let lane = self.lanes.get_mut(&id)?;
-        let staging = staging_bytes(&lane.reads.front()?.1);
-        if self.staged > 0 && self.staged + staging > self.staging {
-            self.starved = true;
-            stats::refused();
+        let mut any_busy = false;
+        let id = self
+            .lanes
+            .iter()
+            .filter_map(|(&id, l)| {
+                let (seq, request, _, _) = l.reads.front()?;
+                any_busy = true;
+                let fits = self.staged == 0
+                    || self.staged.saturating_add(staging_bytes(request)) <= self.staging;
+                fits.then_some(((self.clock[l.class], l.class, l.clock, *seq), id))
+            })
+            .min()
+            .map(|(_, id)| id);
+        let Some(id) = id else {
+            if any_busy {
+                self.starved = true;
+                stats::refused();
+            }
             return None;
-        }
+        };
+        let lane = self.lanes.get_mut(&id)?;
+        let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
+        let staging = staging_bytes(&request);
         lane.running.insert(seq, request.address_destination());
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -556,6 +578,11 @@ impl Lanes {
             staging,
             queued,
         })
+    }
+
+    /// Frees a job's staging while it finishes elsewhere.
+    fn release_staging(&mut self, job: &mut Job) {
+        self.staged -= std::mem::take(&mut job.staging);
     }
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
@@ -1283,6 +1310,76 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging: 16 << 20,
+            starved: false,
+            clock: [0; 3],
+            now: 0,
+            lane_now: [0; 3],
+        };
+        let req = |source_size: u32, options: u64| Request {
+            options,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: source_size,
+            source: std::ptr::null(),
+            offset: 0,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        lanes.lanes.insert(1, Lane::new(1, 8));
+        lanes.lanes.insert(2, Lane::new(0, 8));
+
+        // The first large request (> staging) is still allowed when nothing is staged.
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(req(20 << 20, 0), None));
+        lanes.submit(1);
+        let mut large = lanes.start().expect("first large request allowed");
+        assert_eq!(large.lane, 1);
+        assert_eq!(lanes.staged, 20 << 20);
+        lanes.release_staging(&mut large);
+        assert_eq!(lanes.staged, 0);
+        assert_eq!(large.staging, 0);
+        lanes.finish(&large, Ok(()));
+        assert_eq!(lanes.staged, 0);
+
+        // Hold 10 MiB in flight; high-priority lane 1 wants 12 MiB (does not fit),
+        // normal-priority lane 2 wants 4 MiB (fits): lane 2 starts instead of blocking.
+        lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(req(10 << 20, 0), None));
+        lanes.submit(2);
+        let hold = lanes.start().expect("10 MiB request fits");
+        assert_eq!(lanes.staged, 10 << 20);
+
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(req(12 << 20, 0), None));
+        lanes.submit(1);
+        lanes.lanes.get_mut(&2).unwrap().unsubmitted.push(Command::Read(req(4 << 20, 0), None));
+        lanes.submit(2);
+
+        let small = lanes.start().expect("smaller lane 2 request bypasses the blocked head");
+        assert_eq!(small.lane, 2);
+        assert_eq!(lanes.staged, 14 << 20);
+        assert!(!lanes.starved);
+
+        // Only lane 1's 12 MiB remains, and it does not fit: starved.
+        assert!(lanes.start().is_none());
+        assert!(lanes.starved);
+
+        lanes.finish(&hold, Ok(()));
+        lanes.finish(&small, Ok(()));
+        assert_eq!(lanes.staged, 0);
+        let now_fits = lanes.start().expect("lane 1 fits once staging is free");
+        assert_eq!(now_fits.lane, 1);
+        lanes.finish(&now_fits, Ok(()));
+    }
 
     #[test]
     fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
