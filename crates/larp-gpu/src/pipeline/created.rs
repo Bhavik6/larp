@@ -305,15 +305,20 @@ pub(crate) fn expensive(limit: usize, min_ms: u32) -> HashSet<String> {
         return HashSet::new();
     }
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let mut used = {
+    let used = {
         let used = USED.lock().unwrap_or_else(|e| e.into_inner());
         match used.as_ref() {
             Some(used) => used.clone(),
             None => parse_used(&std::fs::read_to_string(dir.join(USED_FILE)).unwrap_or_default()),
         }
     };
-    used.retain(|_, first| first.ms >= min_ms);
-    let mut by_cost: Vec<(String, FirstUse)> = used.into_iter().collect();
+    costliest(used, limit, min_ms)
+}
+
+/// The `limit` first uses at or over `min_ms`, longest first.
+fn costliest(used: HashMap<String, FirstUse>, limit: usize, min_ms: u32) -> HashSet<String> {
+    let mut by_cost: Vec<(String, FirstUse)> =
+        used.into_iter().filter(|(_, first)| first.ms >= min_ms).collect();
     by_cost.sort_by(|a, b| b.1.ms.cmp(&a.1.ms).then(a.1.order.cmp(&b.1.order)));
     by_cost.truncate(limit);
     by_cost.into_iter().map(|(key, _)| key).collect()
@@ -794,6 +799,31 @@ mod tests {
         assert_eq!(merged[b].order, 9);
         merge_used(&mut merged, [(b.to_owned(), FirstUse { order: 10, frame: 2, ms: 10 })].into_iter().collect());
         assert_eq!(merged[b].ms, 50);
+    }
+
+    #[test]
+    fn prewarm_takes_only_stall_grade_first_uses() {
+        let key = |c: char| c.to_string().repeat(32);
+        let used = [
+            (key('a'), FirstUse { order: 0, frame: 1, ms: 999 }),
+            (key('b'), FirstUse { order: 1, frame: 2, ms: 1000 }),
+            (key('c'), FirstUse { order: 2, frame: 3, ms: 1800 }),
+            (key('d'), FirstUse { order: 3, frame: 4, ms: 1500 }),
+        ]
+        .into_iter()
+        .collect();
+        // M3C's stalled frames were two first uses each, 1.4 to 1.8 s; the
+        // selection must take those and leave a 999 ms one to its draw.
+        let selected = costliest(used, 2, 1000);
+        assert_eq!(selected, HashSet::from([key('c'), key('d')]));
+        let all = [
+            (key('a'), FirstUse { order: 0, frame: 1, ms: 999 }),
+            (key('b'), FirstUse { order: 1, frame: 2, ms: 1000 }),
+            (key('c'), FirstUse { order: 2, frame: 3, ms: 1800 }),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(costliest(all, 10, 1000), HashSet::from([key('b'), key('c')]));
     }
 
     #[test]
