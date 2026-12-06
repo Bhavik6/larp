@@ -2353,6 +2353,23 @@ fn raw_window(offset: u64, first: u64, count: u32, element: u32) -> Option<(u64,
     Some(((start - shift) / 4, dwords, shift as u32))
 }
 
+/// The byte offset and elements a typed buffer view reads from its host copy
+/// when its bytes begin `offset` bytes in and `first` elements on, off the
+/// copy's element grid (`count` elements of `element` bytes): a byte-offset
+/// view (`crate::byteviews`) takes the bytes at `offset + first * element`,
+/// so the view reads what the console's does. `None` when no whole element
+/// lies inside the copy's `width` bytes (the view then reads nothing, as the
+/// console's of no records).
+fn byte_window(offset: u64, first: u64, count: u32, element: u64, width: u64) -> Option<(u64, u32)> {
+    let start = offset.checked_add(first.checked_mul(element)?)?;
+    if element == 0 || start >= width {
+        return None;
+    }
+    let room = (width - start) / element;
+    let count = u64::from(count).min(room).min(u64::from(u32::MAX)) as u32;
+    (count > 0).then_some((start, count))
+}
+
 /// A view heap's table of raw view shifts ([`HostHeap::set_shift`]): the
 /// dwords shaders read, mapped, and what each of them holds, in memory of
 /// ours.
@@ -2735,14 +2752,27 @@ fn buffer_srv_on(
     let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    // The host buffer the view is made on: the copy, or for a typed view
-    // not on an element of it, a buffer of the same bytes on the element's
-    // grid where the copy has one (`Shadow::on_element`: title memory in
-    // place, the fed heap), with its bytes.
+    // The host buffer the view is made on: the copy; for a typed view not
+    // on an element of it, a buffer of the same bytes on the element's grid
+    // where the copy has one (`Shadow::on_element`: title memory in place,
+    // the fed heap); or the copy itself by a byte offset where the host
+    // takes buffer views that way (`crate::byteviews`): the console's typed
+    // views begin at any dword, and a 12-byte one 8 past an element left
+    // null before.
+    let host = host()?;
     let mut on_grid: Option<(ID3D12Resource, u64)> = None;
+    let mut byte_at: Option<u64> = None;
     if window.is_none() {
-        let mut start = offset;
-        if element == 0 || offset % element != 0 {
+        let off_grid = element > 0 && offset % element != 0;
+        if off_grid && crate::byteviews::supported(&host.device) {
+            if let Some((at, count)) =
+                byte_window(offset, u64::from(buffer.FirstElement), buffer.NumElements, element, shadow.host_shape().0)
+            {
+                byte_at = Some(at);
+                buffer.NumElements = count;
+            }
+        }
+        if byte_at.is_none() && (off_grid || element == 0) {
             let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
@@ -2765,28 +2795,35 @@ fn buffer_srv_on(
                 BUFFER_MADE[MADE_ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
             }
-            start = at;
             on_grid = Some((grid, bytes));
+            buffer.FirstElement += at / element;
+        } else if byte_at.is_none() {
+            buffer.FirstElement += offset / element;
         }
-        buffer.FirstElement += start / element;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
     let unit = if window.is_some() { 4 } else { element };
-    buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
+    if byte_at.is_none() {
+        buffer.NumElements = elements_inside(buffer.FirstElement, buffer.NumElements, unit, width);
+    }
     let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
+    // A byte-offset view counts from the bytes it begins at (`byte_at`), not
+    // from the copy's first element.
+    let checked_first = if byte_at.is_some() { 0 } else { first };
+    let checked_width = byte_at.map_or(width, |at| width - at);
+    if !buffer_view_ok(desc.Format, checked_first, count, stride, raw, checked_width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let why = refusal(desc.Format, first, count, raw, unit, width);
-        left_null(why, false, address, len, element, first);
+        let why = refusal(desc.Format, checked_first, count, raw, unit, checked_width);
+        left_null(why, false, address, len, element, checked_first);
         null_buffer(why);
         once!(
             format = desc.Format.0,
-            first,
+            first = checked_first,
             count,
             stride,
             raw,
-            width,
+            width = checked_width,
             "buffer view: the host would refuse it, left null"
         );
         return None;
@@ -2795,7 +2832,6 @@ fn buffer_srv_on(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
     let on_grid = on_grid.map(|g| g.0);
     // The bytes of an element, as `buffer_view_ok` took them.
     let bytes = match () {
@@ -2803,7 +2839,13 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if let Some(byte_at) = byte_at {
+        if !crate::byteviews::srv_at(&host.device, &shadow.buffer, &desc, byte_at, bytes, at) {
+            return None;
+        }
+    } else {
+        crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3823,5 +3865,18 @@ mod tests {
         let word = view_stride(&uav(59, 0, 0)).unwrap_or(0) | view_kind(&uav(59, 0, 0));
         assert_eq!(word & VIEW_STRIDE_BITS, 2, "R16_SINT's stride under the marks");
         assert_eq!(VIEW_STRIDE_BITS & (VIEW_INTEGER | VIEW_SIGNED), 0);
+    }
+
+    /// The typed buffer view the log named: 12-byte elements at 20,960 bytes
+    /// of its host copy (8 past an element) read by a byte offset, its
+    /// count shortened to the bytes the copy has.
+    #[test]
+    fn a_typed_view_off_the_element_grid_reads_through_a_byte_offset() {
+        assert_eq!(byte_window(20_960, 0, 4, 12, 1 << 20), Some((20_960, 4)));
+        assert_eq!(byte_window(20_960, 0, 4, 12, 20_960 + 30), Some((20_960, 2)));
+        assert_eq!(byte_window(20_960, 0, 4, 12, 20_960 + 8), None);
+        assert_eq!(byte_window(20_960, 2, 1, 12, 1 << 20), Some((20_984, 1)));
+        assert_eq!(byte_window(u64::MAX, 0, 1, 12, u64::MAX), None);
+        assert_eq!(byte_window(0, 0, 1, 0, 1 << 20), None);
     }
 }

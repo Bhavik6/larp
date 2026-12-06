@@ -2207,9 +2207,21 @@ pub(crate) fn shown_copy_before(handle: u64) -> Option<bool> {
 static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
-/// Frames a slot keeps a released texture: the title's own wait between a
-/// range's last view and its free (`g_frame_render_counter + 2`).
-const LINGER_FRAMES: u64 = 2;
+/// Milliseconds a slot keeps a released texture. The title waits two frames
+/// between a range's last view and its free (`g_frame_render_counter + 2`),
+/// but a streamed texture's memory is unmapped and mapped again across
+/// gaps longer than that: the slot showed black for 0.3 to 2 s at scene
+/// loads in FoxHound's runs (faces, books, posters and sleeves), which
+/// keeps the old texture for three seconds before it lets the slot read
+/// null.
+const LINGER_MS: u64 = 3000;
+
+/// Whether a slot that showed a texture released at `since` ms keeps it:
+/// not until it has been away [`LINGER_MS`] (a clock that does not move
+/// keeps it).
+fn linger_spent(since: u64, now: u64) -> bool {
+    now.saturating_sub(since) >= LINGER_MS
+}
 
 /// The slot at `handle` shows `hosted`, whose memory the title released
 /// (the drain ahead of submission `number`, `Host::texture_drain`). The
@@ -2220,10 +2232,13 @@ const LINGER_FRAMES: u64 = 2;
 /// texture for what the slot shows, and a record of the same texture is
 /// held on it until its copy runs before every reader), or else until
 /// submission `number` and every one before it have finished and
-/// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
+/// [`LINGER_MS`] milliseconds have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
+    LINGER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((number, crate::host::now_ms(), handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -2238,7 +2253,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     if LINGERING.load(Relaxed) == 0 {
         return Vec::new();
     }
-    let frame = crate::frame::current();
+    let now = crate::host::now_ms();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
@@ -2250,7 +2265,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         while i < all.len() {
             let (number, since, handle, _) = &all[i];
             if *number <= finished
-                && since + LINGER_FRAMES <= frame
+                && linger_spent(*since, now)
                 && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
                 && !freed_held(handle)
             {
@@ -4920,5 +4935,20 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A streamed texture's memory is unmapped and mapped again across gaps
+    /// of up to two seconds: its slot keeps the old texture through them,
+    /// and lets it go after three.
+    #[test]
+    fn a_released_texture_keeps_its_slot_through_a_streaming_gap() {
+        assert!(!linger_spent(0, 1_999));
+        assert!(linger_spent(0, 3_000));
+        assert!(linger_spent(5_000, 8_001));
     }
 }

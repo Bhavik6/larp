@@ -111,23 +111,33 @@ fn by_offset(device: &ID3D12Device) -> Option<&'static ByOffset> {
         .as_ref()
 }
 
-/// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
-/// by byte offset where the device has it, else by element. `element` is the
-/// bytes of one of its elements (4 for a raw view, the stride of a
-/// structured one, the format's size of a typed one). A view the runtime
-/// refuses by byte offset leaves the slot as it was, said once.
-pub(crate) fn srv(
+/// Whether the host device makes buffer views by byte offset
+/// (`D3D12_OPTIONS22.CreateByteOffsetViewsSupported` with
+/// `ID3D12Device15`; [`by_offset`]).
+pub(crate) fn supported(device: &ID3D12Device) -> bool {
+    by_offset(device).is_some()
+}
+
+/// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`
+/// at `offset` bytes from the buffer's start, `element` bytes an element (4
+/// for a raw view, the stride of a structured one, the format's size of a
+/// typed one). False if the device has no byte-offset views, or if it
+/// refused this one (said once); the slot is then as it was.
+///
+/// A typed view the title begins off its host copy's element grid (its
+/// first element at 20,960 bytes of a 12-byte element, say: 8 past one)
+/// cannot be made by element at all; by byte offset it reads the title's
+/// bytes, which is what the console's view reads.
+pub(crate) fn srv_at(
     device: &ID3D12Device,
     buffer: &ID3D12Resource,
     desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    offset: u64,
     element: u64,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
+) -> bool {
     let Some(by_offset) = by_offset(device).filter(|_| element > 0) else {
-        // SAFETY: a live buffer and a slot of a heap of ours.
-        unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
-        crate::shows::wrote(at, Some(buffer), "as a buffer view");
-        return;
+        return false;
     };
     // SAFETY: the caller's view is a buffer's.
     let view = unsafe { desc.Anonymous.Buffer };
@@ -135,7 +145,7 @@ pub(crate) fn srv(
         format: desc.Format,
         dimension: BYTE_OFFSET,
         mapping: desc.Shader4ComponentMapping,
-        offset: view.FirstElement * element,
+        offset,
         size: u64::from(view.NumElements) * element,
         stride: view.StructureByteStride,
         flags: view.Flags,
@@ -144,19 +154,40 @@ pub(crate) fn srv(
     let made = unsafe { (by_offset.create)(by_offset.device.as_raw(), buffer.as_raw(), &by_bytes, at) };
     if made.is_ok() {
         crate::shows::wrote(at, Some(buffer), "as a buffer view");
+        return true;
     }
-    if made.is_err() {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = %windows::core::Error::from(made),
-                format = desc.Format.0,
-                offset = format_args!("{:#x}", by_bytes.offset),
-                size = format_args!("{:#x}", by_bytes.size),
-                stride = by_bytes.stride,
-                flags = by_bytes.flags.0,
-                "buffer view by byte offset: refused, its slot is left as it was"
-            );
-        });
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::warn!(
+            error = %windows::core::Error::from(made),
+            format = desc.Format.0,
+            offset = format_args!("{:#x}", by_bytes.offset),
+            size = format_args!("{:#x}", by_bytes.size),
+            stride = by_bytes.stride,
+            flags = by_bytes.flags.0,
+            "buffer view by byte offset: refused, its slot is left as it was"
+        );
+    });
+    false
+}
+
+/// The buffer view `desc` (dimension BUFFER) of `buffer` into the slot `at`:
+/// by byte offset where the device has it, else by element. `element` is the
+/// bytes of one of its elements. A view the runtime refuses by byte offset is
+/// made by element as before (said once).
+pub(crate) fn srv(
+    device: &ID3D12Device,
+    buffer: &ID3D12Resource,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+    element: u64,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) {
+    // SAFETY: the caller's view is a buffer's.
+    let view = unsafe { desc.Anonymous.Buffer };
+    if srv_at(device, buffer, desc, view.FirstElement * element, element, at) {
+        return;
     }
+    // SAFETY: a live buffer and a slot of a heap of ours.
+    unsafe { device.CreateShaderResourceView(buffer, Some(desc), at) };
+    crate::shows::wrote(at, Some(buffer), "as a buffer view");
 }
