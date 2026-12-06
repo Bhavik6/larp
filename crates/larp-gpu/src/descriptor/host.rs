@@ -1525,11 +1525,15 @@ impl HostHeap {
         // next written.
         let from = (self.dynamic_base + at) as usize;
         let to = from + end.saturating_sub(at as usize);
+        let mut retired = Vec::new();
         for slot in self.kept.get(from..to).into_iter().flatten() {
             let old = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(old) = old {
-                crate::host::retire(old);
+                retired.push(old);
             }
+        }
+        if !retired.is_empty() {
+            crate::host::retire(retired);
         }
     }
 
@@ -1608,7 +1612,17 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(cur), Some(new)) = (kept.as_ref(), resource.as_ref())
+                && windows::core::Interface::as_raw(cur) == windows::core::Interface::as_raw(new)
+            {
+                return;
+            }
+            if kept.is_none() && resource.is_none() {
+                return;
+            }
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
