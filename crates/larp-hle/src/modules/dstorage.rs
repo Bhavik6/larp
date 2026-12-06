@@ -419,6 +419,17 @@ struct Job {
 // SAFETY: as for `Lane`.
 unsafe impl Send for Job {}
 
+/// Workers to start by default: two cores fewer than the machine has, so the
+/// title's own threads are not competing with a full set of storage workers
+/// on the scheduler's lock and the memory bus.
+fn default_worker_count(parallelism: usize) -> usize {
+    if parallelism >= 6 {
+        (parallelism - 2).max(2)
+    } else {
+        parallelism
+    }
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -445,7 +456,8 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let default_workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let default_workers = std::thread::available_parallelism()
+            .map_or(4, |n| default_worker_count(n.get()));
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -1310,6 +1322,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn default_worker_count_reserves_cores_at_six_or_more() {
+        assert_eq!(default_worker_count(1), 1);
+        assert_eq!(default_worker_count(4), 4);
+        assert_eq!(default_worker_count(5), 5);
+        assert_eq!(default_worker_count(6), 4);
+        assert_eq!(default_worker_count(8), 6);
+        assert_eq!(default_worker_count(16), 14);
+    }
 
     #[test]
     fn start_bypasses_head_of_line_blocking_across_lanes_and_allows_first_large_request() {
