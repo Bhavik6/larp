@@ -28,7 +28,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        for file in [FILE, SHADERS_FILE, QUADS_FILE] {
+        for file in [FILE, SHADERS_FILE, QUADS_FILE, KEYS_FILE] {
             let _ = std::fs::remove_file(self.0.join(file));
         }
         let _ = std::fs::remove_dir(&self.0);
@@ -134,6 +134,11 @@ fn catalog_shares_registered_shader_payloads() {
         let (listed, whole) = parse(&recipes);
         assert_eq!(whole, recipes.len() as u64);
         assert_eq!(listed.len(), CONTAINER_COUNT);
+        let keys = std::fs::read(dir.0.join(KEYS_FILE)).unwrap();
+        assert_eq!(keys.len(), KEYS_TAG.len() + CONTAINER_COUNT * KEY_RECORD);
+        let (saved_keys, _, end) = read_keys(&dir.0);
+        assert!(end);
+        assert_eq!(saved_keys.len(), CONTAINER_COUNT);
         for (recipe, owner) in listed.iter().zip(&live) {
             assert_eq!(
                 recipe.shaders.as_slice(),
@@ -164,6 +169,10 @@ fn catalog_shares_registered_shader_payloads() {
         assert!(
             std::fs::read(&recipes_path).unwrap() == recipes,
             "warm save changed the recipe store"
+        );
+        assert!(
+            std::fs::read(dir.0.join(KEYS_FILE)).unwrap() == keys,
+            "warm save changed the keys"
         );
         println!("warm catalog: 0 new containers, {added} new recipes, both files byte-identical");
     }
@@ -197,6 +206,9 @@ fn catalog_shares_registered_shader_payloads() {
     for shader in [&first[0], &first[1], &second[1]] {
         assert_eq!(counts.get(&shader.hash), Some(&1));
     }
+    let (saved_keys, _, end) = read_keys(&dir.0);
+    assert!(end);
+    assert_eq!(saved_keys.len(), CONTAINER_COUNT + 2);
     let (listed, _) = parse(&std::fs::read(recipes_path).unwrap());
     for shaders in [&first, &second] {
         let stages: Vec<_> = shaders

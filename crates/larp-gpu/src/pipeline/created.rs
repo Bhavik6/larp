@@ -59,6 +59,14 @@ use super::host::GraphicsState;
 
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
+/// The records' keys, in the list's order, 32 hex digits each: beside the
+/// list so a start knows which records already have a blob without
+/// replaying every record's graphics state and key. A run that finds no
+/// key file (or one a kill cut short) works the missing keys out as it did
+/// before, and the next save writes them all.
+const KEYS_FILE: &str = "created-keys.bin";
+const KEYS_TAG: &[u8; 8] = b"VICPKEY1";
+const KEY_RECORD: usize = 32;
 /// The containers of the listed creations' shaders, each behind its length.
 const SHADERS_FILE: &str = "created-shaders.bin";
 const SHADERS_TAG: &[u8; 8] = b"VICPSHD1";
@@ -362,6 +370,13 @@ pub(crate) fn waiting() -> bool {
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
     keys: HashSet<String>,
+    /// The records' keys in the file's order, and where [`KEYS_FILE`] ends
+    /// (up to its last whole key), how many keys it held, and whether it
+    /// matched the records (`false`: the next save rewrites it whole).
+    ordered: Vec<String>,
+    keys_whole: u64,
+    keys_written: usize,
+    keys_ready: bool,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
@@ -377,10 +392,17 @@ impl Disk {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(error) => return Err(error),
         };
-        let (records, whole) = parse(&bytes);
+        let (mut records, whole) = parse(&bytes);
+        let (keys, keys_whole, keys_end) = read_keys(dir);
+        let keys_written = attach_keys(&mut records, keys);
+        let ordered: Vec<String> = records.iter_mut().map(Listed::key).collect();
         let (shaders, shaders_whole) = shader_index(&dir.join(SHADERS_FILE))?;
         Ok(Self {
-            keys: records.iter().map(Listed::key).collect(),
+            keys: ordered.iter().cloned().collect(),
+            ordered,
+            keys_whole,
+            keys_written,
+            keys_ready: keys_end && keys_written == records.len() && keys_whole == KEYS_TAG.len() as u64 + (keys_written * KEY_RECORD) as u64,
             whole,
             shaders,
             shaders_whole,
@@ -398,6 +420,45 @@ fn open_at(path: &Path, whole: u64) -> io::Result<File> {
 
 fn buffered_writer<W: Write>(file: W) -> BufWriter<W> {
     BufWriter::with_capacity(CATALOG_BUFFER_CAPACITY, file)
+}
+
+/// Writes every record's key whole ([`KEYS_FILE`]): to a temporary name
+/// beside it, renamed over it when complete.
+fn write_keys(dir: &Path, keys: &[String]) -> io::Result<u64> {
+    let path = dir.join(KEYS_FILE);
+    let tmp = path.with_extension("tmp");
+    let mut out = Vec::with_capacity(KEYS_TAG.len() + keys.len() * KEY_RECORD);
+    out.extend_from_slice(KEYS_TAG);
+    for key in keys {
+        if key.len() != KEY_RECORD || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a pipeline key is not 32 hex digits"));
+        }
+        out.extend_from_slice(key.as_bytes());
+    }
+    std::fs::write(&tmp, &out).and_then(|()| std::fs::rename(&tmp, &path))?;
+    Ok(out.len() as u64)
+}
+
+/// Appends keys at `whole` ([`KEYS_FILE`]); the file's length then.
+fn append_keys<'a>(path: &Path, whole: u64, keys: impl Iterator<Item = &'a str>) -> io::Result<u64> {
+    let mut out = buffered_writer(open_at(path, whole)?);
+    let mut end = whole;
+    if end == 0 {
+        out.write_all(KEYS_TAG)?;
+        end = KEYS_TAG.len() as u64;
+    }
+    for key in keys {
+        if key.len() != KEY_RECORD || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a pipeline key is not 32 hex digits"));
+        }
+        out.write_all(key.as_bytes())?;
+        end += KEY_RECORD as u64;
+    }
+    out.flush()?;
+    let (file, _) = out.into_parts();
+    file.sync_data()?;
+    Ok(end)
 }
 
 /// Writes `bodies`, each behind its length, at `whole` of the file at
@@ -512,7 +573,32 @@ fn save_to(
         }
     }
     let count = new.len();
-    disk.keys.extend(new.into_iter().map(|(key, _)| key));
+    let new_keys: Vec<String> = new.iter().map(|(key, _)| key.clone()).collect();
+    disk.keys.extend(new_keys.iter().cloned());
+    disk.ordered.extend(new_keys.iter().cloned());
+    // The records are written first, so a kill between the two appends
+    // leaves a shorter key file the next start completes by working the
+    // tail out. A key file that was missing, torn or not in step with the
+    // list is written whole; afterwards only the new keys are appended.
+    let old = disk.ordered.len() - count;
+    let keys = if !disk.keys_ready || disk.keys_written < old {
+        write_keys(dir, &disk.ordered)
+    } else if count > 0 {
+        append_keys(&dir.join(KEYS_FILE), disk.keys_whole, new_keys.iter().map(String::as_str))
+    } else {
+        Ok(disk.keys_whole)
+    };
+    match keys {
+        Ok(whole) => {
+            disk.keys_whole = whole;
+            disk.keys_written = disk.ordered.len();
+            disk.keys_ready = true;
+        }
+        Err(e) => {
+            disk.keys_ready = false;
+            tracing::warn!(error = %e, "pipeline catalog: the records' keys are not written, the next start works them out");
+        }
+    }
     if !new_quads.is_empty() {
         let written = OpenOptions::new().create(true).append(true).open(dir.join(QUADS_FILE)).and_then(|mut file| {
             file.write_all(new_quads.iter().map(|key| format!("{key}\n")).collect::<String>().as_bytes())
@@ -626,6 +712,9 @@ pub(crate) struct Listed {
     pub(crate) shaders: Vec<(&'static str, String)>,
     /// A stream's subobjects, type and data; `None` if it was no stream.
     state: Option<Vec<(u32, Vec<u8>)>>,
+    /// The key [`Listed::key`] gives: from [`KEYS_FILE`] when it has one
+    /// for this record, else worked out once and kept here.
+    key: Option<String>,
 }
 
 impl Listed {
@@ -663,9 +752,18 @@ impl Listed {
     }
 
     /// The key the title pipeline has across runs (`make::key_of`).
-    pub(crate) fn key(&self) -> String {
-        super::make::key_of(self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), self.graphics().as_deref())
+    pub(crate) fn key(&mut self) -> String {
+        if let Some(key) = &self.key {
+            return key.clone();
+        }
+        let key = super::make::key_of(
+            self.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
+            self.graphics().as_deref(),
+        );
+        self.key = Some(key.clone());
+        key
     }
+
 }
 
 /// An input layout's names and elements from a record's data.
@@ -737,7 +835,37 @@ fn listed(body: &[u8]) -> Option<Listed> {
             Some(state)
         }
     };
-    Some(Listed { shaders, state })
+    Some(Listed { shaders, state, key: None })
+}
+
+/// The keys [`KEYS_FILE`] holds, the length up to its last whole record, and
+/// whether the file ends there (nothing after a torn record).
+fn read_keys(dir: &Path) -> (Vec<String>, u64, bool) {
+    let bytes = std::fs::read(dir.join(KEYS_FILE)).unwrap_or_default();
+    let mut keys = Vec::new();
+    if !bytes.starts_with(KEYS_TAG) {
+        return (keys, 0, false);
+    }
+    for record in bytes[KEYS_TAG.len()..].chunks_exact(KEY_RECORD) {
+        let Ok(key) = std::str::from_utf8(record) else { break };
+        if !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+            break;
+        }
+        keys.push(key.to_owned());
+    }
+    let whole = KEYS_TAG.len() as u64 + (keys.len() * KEY_RECORD) as u64;
+    (keys, whole, whole == bytes.len() as u64)
+}
+
+/// Gives each record in turn one of `keys`, as many as both have; the keys
+/// are in the list's order.
+fn attach_keys(records: &mut [Listed], keys: Vec<String>) -> usize {
+    let mut taken = 0;
+    for (record, key) in records.iter_mut().zip(keys) {
+        record.key = Some(key);
+        taken += 1;
+    }
+    taken
 }
 
 /// The records of a file's bytes, and the length up to the last whole one
@@ -762,7 +890,10 @@ fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
     let Some(dir) = super::blobs::dir() else { return Vec::new() };
-    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
+    let (mut records, _) = parse(&std::fs::read(dir.join(FILE)).unwrap_or_default());
+    let (keys, _, _) = read_keys(dir);
+    attach_keys(&mut records, keys);
+    records
 }
 
 #[cfg(test)]
@@ -776,6 +907,55 @@ mod retry_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_read_back_in_order_and_a_torn_tail_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("larp-created-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let keys: Vec<String> = [
+            "0123456789abcdef0123456789abcdef",
+            "fedcba9876543210fedcba9876543210",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        let whole = write_keys(&dir, &keys).unwrap();
+        let (read, read_whole, end) = read_keys(&dir);
+        assert_eq!(read, keys);
+        assert_eq!(read_whole, whole);
+        assert!(end);
+        // A key a kill cut short is left out, and the file is not taken as in step.
+        let path = dir.join(KEYS_FILE);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"00112233");
+        std::fs::write(&path, &bytes).unwrap();
+        let (read, read_whole, end) = read_keys(&dir);
+        assert_eq!(read, keys);
+        assert_eq!(read_whole, whole);
+        assert!(!end);
+        // A file of another tag holds no keys.
+        std::fs::write(&path, b"VICOTHER and more").unwrap();
+        let (read, read_whole, end) = read_keys(&dir);
+        assert!(read.is_empty());
+        assert_eq!(read_whole, 0);
+        assert!(!end);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_keys_attach_in_the_lists_order() {
+        let mut records: Vec<Listed> = (0..2)
+            .map(|_| Listed { shaders: Vec::new(), state: None, key: None })
+            .collect();
+        let keys: Vec<String> = [
+            "00112233445566778899aabbccddeeff",
+            "ffeeddccbbaa99887766554433221100",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert_eq!(attach_keys(&mut records, keys.clone()), 2);
+        assert_eq!(records[0].key.as_deref(), Some(keys[0].as_str()));
+        assert_eq!(records[1].key.as_deref(), Some(keys[1].as_str()));
+    }
 
     #[test]
     fn first_use_records_read_back_and_keep_the_longest_ask() {

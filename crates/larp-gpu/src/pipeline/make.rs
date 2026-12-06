@@ -85,6 +85,16 @@ unsafe impl Sync for Pending {}
 impl Pending {
     pub(crate) fn new(shaders: Vec<Arc<Shader>>, graphics: Option<Box<GraphicsState>>) -> Pending {
         let key = key_of(shaders.iter().map(|s| (s.stage, s.hash.as_str())), graphics.as_deref());
+        Pending::new_with_key(shaders, graphics, key)
+    }
+
+    /// [`Pending::new`] with the key a listed record already carries
+    /// (`super::created::Listed::key`).
+    pub(crate) fn new_with_key(
+        shaders: Vec<Arc<Shader>>,
+        graphics: Option<Box<GraphicsState>>,
+        key: String,
+    ) -> Pending {
         Pending {
             shaders,
             graphics,
@@ -1036,12 +1046,13 @@ fn listed() {
     let _ = STARTED.set(Instant::now());
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
-        let list = super::created::list();
+        let mut list = super::created::list();
         let bytes = super::created::container_bytes();
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
-        for listed in &list {
+        for listed in &mut list {
+            let key = listed.key();
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1051,7 +1062,7 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
-            let p = shared(Pending::new(shaders, listed.graphics()));
+            let p = shared(Pending::new_with_key(shaders, listed.graphics(), key));
             queue(&p, false);
             queued += 1;
             if p.graphics.is_some() && with_variant.contains(p.key()) {
