@@ -4,14 +4,15 @@ title Larp - Series X (Keyboard + Mouse)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
-if not exist "%LARP_ROOT%\game-dir.txt" (
-    echo ERROR: game-dir.txt not found!
-    echo Please run 1-Select-Game-Folder.bat first to choose your game folder.
-    pause
-    exit /b 1
+if not defined LARP_GAME_DIR (
+    if not exist "%LARP_ROOT%\game-dir.txt" (
+        echo ERROR: game-dir.txt not found!
+        echo Please run 1-Select-Game-Folder.bat first to choose your game folder.
+        pause
+        exit /b 1
+    )
+    set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
 )
-
-set /p "LARP_GAME_DIR="<"%LARP_ROOT%\game-dir.txt"
 set "LARP_GAME_DIR=%LARP_GAME_DIR:"=%"
 if "%LARP_GAME_DIR:~-1%"=="\" set "LARP_GAME_DIR=%LARP_GAME_DIR:~0,-1%"
 set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
@@ -29,19 +30,19 @@ if not exist "%LARP_ROOT%\data" mkdir "%LARP_ROOT%\data"
 if not exist "%LARP_ROOT%\logs" mkdir "%LARP_ROOT%\logs"
 if not exist "%LARP_ROOT%\mods" mkdir "%LARP_ROOT%\mods"
 
-set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
-set "LARP_DATA_DIR=%LARP_ROOT%\data"
-set "LARP_DLSS_PATH=%LARP_ROOT%\bin\dlss"
-set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
-set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
-set "LARP_CONTROLS=mnk"
-set "LARP_CONTROLS_INI=%LARP_ROOT%\controls.ini"
-set "LARP_PROMPTS=keys"
-set "LARP_MOUSE_CAMERA=direct"
-set "LARP_KEYBOARD_DRIVING=1"
-set "LARP_VEHICLE_AUTO_CENTER=0"
-set "LARP_DISPLAY_MODE=borderless"
-set "LARP_PRELOAD_THREADS=high"
+if not defined LARP_CACHE_DIR set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
+if not defined LARP_DATA_DIR set "LARP_DATA_DIR=%LARP_ROOT%\data"
+if not defined LARP_DLSS_PATH set "LARP_DLSS_PATH=%LARP_ROOT%\bin\dlss"
+if not defined LARP_FSR_PATH set "LARP_FSR_PATH=%LARP_ROOT%\bin\fsr"
+if not defined LARP_SHADER_REPLACE set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
+if not defined LARP_CONTROLS set "LARP_CONTROLS=mnk"
+if not defined LARP_CONTROLS_INI set "LARP_CONTROLS_INI=%LARP_ROOT%\controls.ini"
+if not defined LARP_PROMPTS set "LARP_PROMPTS=keys"
+if not defined LARP_MOUSE_CAMERA set "LARP_MOUSE_CAMERA=direct"
+if not defined LARP_KEYBOARD_DRIVING set "LARP_KEYBOARD_DRIVING=1"
+if not defined LARP_VEHICLE_AUTO_CENTER set "LARP_VEHICLE_AUTO_CENTER=0"
+if not defined LARP_DISPLAY_MODE set "LARP_DISPLAY_MODE=borderless"
+if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=high"
 
 echo Starting Larp (Series X, Keyboard + Mouse)...
 echo Game:     %LARP_GAME_DIR%
