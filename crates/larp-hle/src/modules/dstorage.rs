@@ -650,15 +650,13 @@ impl Lane {
 }
 
 /// Staging bytes a request holds while it runs: what it buffers between
-/// the file and the destination. Raw reads go straight to their
-/// destination, memory sources need none (as on the console).
+/// the file and the destination. Plain file reads have a bounce buffer too;
+/// zlib before BCPack also holds the inflated source alongside the input.
 fn staging_bytes(request: &Request) -> u64 {
-    let buffered = request.options & (ZLIB | BCPACK) != 0;
-    if buffered && request.options & MEMORY_SOURCE == 0 {
-        u64::from(request.source_size)
-    } else {
-        0
-    }
+    let file = request.options & MEMORY_SOURCE == 0;
+    let two_stages = request.options & ZLIB != 0 && request.options & BCPACK != 0;
+    u64::from(file) * u64::from(request.source_size)
+        + u64::from(two_stages) * u64::from(request.intermediate_size)
 }
 
 /// Ends a queue: what was not started is dropped, and this waits for the
@@ -1285,6 +1283,21 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    #[test]
+    fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
+        let base = Request {
+            options: 0, destination: std::ptr::null_mut(), _page_offset: 0, destination_size: 64 << 20,
+            source: std::ptr::null(), offset: 0, source_size: 8 << 20, intermediate_size: 24 << 20,
+            tag: 0, name: std::ptr::null(),
+        };
+        let size = |options| staging_bytes(&Request { options, ..base });
+        assert_eq!(size(0) * 4, STAGING);
+        assert_eq!(size(MEMORY_SOURCE), 0);
+        assert_eq!(size(ZLIB), 8 << 20);
+        assert_eq!(size(ZLIB | 2), STAGING);
+        assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
 
     fn queue_for_test() -> *mut Instance<Queue> {
         let desc = QueueDesc { source_type: 0, capacity: 8, priority: 0, name: std::ptr::null(), unknown: 1 };
