@@ -764,6 +764,11 @@ impl Listed {
         key
     }
 
+    /// Whether the title's call was a stream, whose subobjects make its
+    /// graphics state.
+    pub(crate) fn has_state(&self) -> bool {
+        self.state.is_some()
+    }
 }
 
 /// An input layout's names and elements from a record's data.

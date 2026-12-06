@@ -931,7 +931,7 @@ fn until_made(p: &Pending, left: Duration) {
 }
 
 /// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
+pub(crate) fn quad_key(key: &str) -> String {
     blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
@@ -1047,12 +1047,32 @@ fn listed() {
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         let mut list = super::created::list();
-        let bytes = super::created::container_bytes();
-        let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
-        let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        // Read and hashed only if a record needs its shaders (all are on
+        // disk on a warm start).
+        let bytes = std::cell::OnceCell::new();
+        let mut stored: Option<super::created::ListedShaders> = None;
+        let [mut queued, mut variants, mut without_shader, mut with_blob] = [0u64; 4];
         for listed in &mut list {
+            // From the key file where it has one: no graphics state is
+            // rebuilt for a record whose blob is on disk.
             let key = listed.key();
+            let compute = matches!(listed.shaders.as_slice(), [("compute", _)]);
+            let variant = !compute && listed.has_state() && with_variant.contains(&key);
+            let variant_key = variant.then(|| quad_key(&key));
+            // `queue` would pass it over after building it: nothing to
+            // resolve or make, and a quad mask variant only when its own
+            // blob is not there yet.
+            if !compute
+                && super::blobs::on_disk_by_key(&key)
+                && variant_key.as_deref().is_none_or(super::blobs::on_disk_by_key)
+            {
+                with_blob += 1;
+                continue;
+            }
+            let stored = stored.get_or_insert_with(|| {
+                super::created::ListedShaders::new(bytes.get_or_init(super::created::container_bytes))
+            });
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
                 .iter()
@@ -1065,7 +1085,7 @@ fn listed() {
             let p = shared(Pending::new_with_key(shaders, listed.graphics(), key));
             queue(&p, false);
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
+            if variant && p.graphics.is_some() {
                 queue(&shared(Pending::quad_of(&p)), false);
                 variants += 1;
             }
@@ -1073,6 +1093,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            skipped_with_blob = with_blob,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
