@@ -843,8 +843,9 @@ struct Pending {
 /// reads it there at every draw), so the bytes need not be read inside the
 /// title's call: the texture thread reads and detiles them ([`read_late`]),
 /// or the drain that reaches the upload first. A release of the memory
-/// marks the upload ([`release`], before the memory goes): a read that ends
-/// after the mark is thrown away, and none starts.
+/// marks an upload no slot shows ([`release`], before the memory goes): a
+/// read that ends after the mark is thrown away, and none starts. One a
+/// slot shows is kept for its drain ([`keep_for_release`]).
 struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
@@ -2712,10 +2713,36 @@ pub(crate) fn fail_next_upload_for_test(complete_read: impl FnOnce()) {
     assert!(!FAIL_NEXT_UPLOAD.with(std::cell::Cell::get), "read did not attempt an upload");
 }
 
+/// Whether an upload in a released range is kept for its drain: only if a
+/// slot names its texture (shows it, is held on it, or was freed while
+/// showing it) and the texture was made. Bytes already read are in upload
+/// memory, which the release does not touch, so they are kept for an unmap
+/// or a handle release too. Bytes not read yet are kept only for a pager
+/// release, whose caller has not given the range back: they are read before
+/// [`release`] returns.
+fn keep_for_release(state: &Bytes, named: bool, made: bool, why: usize) -> bool {
+    if !named || !made {
+        return false;
+    }
+    match state {
+        Bytes::Read(..) => true,
+        Bytes::Waiting | Bytes::Reading => why == RELEASES,
+        Bytes::Dropped => false,
+    }
+}
+
 /// The memory `[start, start + len)` holds no texture any more: the entries
 /// starting there leave the registry, their queued uploads are dropped,
 /// and the slots showing textures of the range show released textures from
 /// here on ([`linger`], from the next drain). The entries removed.
+///
+/// An upload whose texture a slot shows is not dropped: the slot goes on
+/// naming the texture ([`linger`]), so its bytes are still read. One already
+/// read is in upload memory, which the release does not touch, and waits
+/// for its drain as any other. One not read yet is read here, before the
+/// range can be handed out again, for a pager release only (`crate::streamed::released`
+/// runs before the title's free); for an unmap or a handle release the
+/// source is gone or is no memory at all.
 fn release(start: u64, len: u64, why: usize) -> u64 {
     if len == 0 {
         return 0;
@@ -2725,7 +2752,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
     // The staged views' entries of every view written of the range end,
     // whether or not the registry has an entry there.
     crate::descriptor::stage::left(start, end);
-    with_registry(|r| {
+    let (gone, kept) = with_registry(|r| {
         if why == HANDLE_RELEASES {
             r.take_creation_slots(start);
             r.remove_waiting(start);
@@ -2739,7 +2766,22 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
         if r.entries.range(..start).next_back().is_some_and(|(a, e)| e.shape.meets(*a, start, end)) {
             add(OVERLAP_LEFT, 1);
         }
-        let addresses: Vec<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
+        // The addresses a slot shows now, and every texture a slot names:
+        // one shown, one a hold keeps for a moved texture, one a freed slot
+        // keeps for a list in flight. An upload of one is kept.
+        let shown: BTreeSet<u64> = r.by_address.range(start..end).map(|(a, _)| *a).collect();
+        let mut named: Vec<Arc<Hosted>> = r
+            .by_address
+            .range(start..end)
+            .flat_map(|(_, hosts)| hosts.iter().map(|(_, hosted)| hosted.clone()))
+            .collect();
+        if HOLDING.load(Relaxed) > 0 {
+            named.extend(held().values().map(|h| h.hosted.clone()));
+        }
+        if FREED_COUNT.load(Relaxed) > 0 {
+            named.extend(freed().values().map(|f| f.showed.clone()));
+        }
+        let addresses: Vec<u64> = shown.iter().copied().collect();
         let mut unbind = Vec::new();
         for a in addresses {
             for (handle, hosted) in r.by_address.remove(&a).unwrap_or_default() {
@@ -2749,11 +2791,21 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 unbind.push((handle, hosted));
             }
         }
+        let mut kept = Vec::new();
         with_queue(|q| {
             // Before the memory goes: a read of it that has not ended is
-            // thrown away (`read_late`), and none starts.
+            // thrown away (`read_late`), and none starts -- unless a slot
+            // shows the texture and the bytes are kept for it
+            // ([`keep_for_release`]); those not yet read are read after the
+            // locks are let go, before this returns.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
+                let made = p.late.hosted.made().is_some();
+                let is_named = named.iter().any(|h| Arc::ptr_eq(h, &p.late.hosted));
+                if keep_for_release(&p.late.state(), is_named, made, why) {
+                    kept.push(p.late.clone());
+                    continue;
+                }
                 let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
                 freed += bytes;
                 add(DROPPED, 1);
@@ -2761,8 +2813,16 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             q.bytes = q.bytes.saturating_sub(freed);
             q.unbind.extend(unbind);
         });
-        gone.len() as u64
-    })
+        (gone.len() as u64, kept)
+    });
+    // The registry's lock is let go: a read may end in it. The texture
+    // thread never waits for this one, so a read it is in finishes; a drain
+    // may take the upload meanwhile, which reads it first (or waits for the
+    // read this one starts).
+    for late in kept {
+        read_late(&late, true);
+    }
+    gone
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
@@ -5022,7 +5082,7 @@ pub mod mips {
 mod tests {
     use std::sync::{Condvar, Mutex};
 
-    use super::{Bytes, drop_for_release, settle_reading};
+    use super::{Bytes, HANDLE_RELEASES, RELEASES, UNMAPS, drop_for_release, keep_for_release, settle_reading};
 
     #[test]
     fn read_late_release_during_read_restores_queue_bytes_without_affecting_unrelated_uploads() {
@@ -5067,5 +5127,54 @@ mod tests {
         let freed = drop_for_release(&normal_state, &normal_settled).expect("a read releases");
         normal_q_bytes = normal_q_bytes.saturating_sub(freed);
         assert_eq!(normal_q_bytes, unrelated);
+    }
+
+    // The four release/binding cases below decide only whether an upload
+    // already in the queue is kept; no host texture or device is involved.
+
+    #[test]
+    fn release_before_upload_reads_the_still_mapped_source() {
+        // A pager release runs before the title frees the range: a read not
+        // started is kept and finished by `release`; an unmap or handle
+        // release must not read it (the source is gone or is a handle).
+        for state in [Bytes::Waiting, Bytes::Reading] {
+            assert!(keep_for_release(&state, true, true, RELEASES));
+            assert!(!keep_for_release(&state, true, true, UNMAPS));
+            assert!(!keep_for_release(&state, true, true, HANDLE_RELEASES));
+        }
+    }
+
+    #[test]
+    fn source_range_reuse_cannot_change_bytes_already_read() {
+        // Read bytes live in upload memory, not in the title's range, so a
+        // release of any kind keeps them for the drain; unread bytes of a
+        // reused range are never read.
+        let read = Bytes::Read(None, 4096);
+        assert!(keep_for_release(&read, true, true, RELEASES));
+        assert!(keep_for_release(&read, true, true, UNMAPS));
+        assert!(keep_for_release(&read, true, true, HANDLE_RELEASES));
+        assert!(!keep_for_release(&Bytes::Waiting, true, true, UNMAPS));
+    }
+
+    #[test]
+    fn gpu_written_or_unused_textures_are_not_forced_read() {
+        // No queued upload exists for a GPU-written texture, and a pending
+        // upload no slot names (or whose texture was never made) is not read
+        // for a descriptor that cannot name it.
+        let waiting = Bytes::Waiting;
+        assert!(!keep_for_release(&waiting, false, true, RELEASES));
+        assert!(!keep_for_release(&waiting, true, false, RELEASES));
+        assert!(!keep_for_release(&Bytes::Read(None, 1), false, true, UNMAPS));
+        assert!(!keep_for_release(&Bytes::Dropped, true, true, RELEASES));
+    }
+
+    #[test]
+    fn concurrent_descriptor_binding_keeps_the_shown_upload() {
+        // The slot that shows the texture is the reason to keep it: a read
+        // in flight is waited for, not discarded, and a handle release keeps
+        // bytes already read for the slot that still names the texture.
+        assert!(keep_for_release(&Bytes::Reading, true, true, RELEASES));
+        assert!(keep_for_release(&Bytes::Read(None, 1), true, true, HANDLE_RELEASES));
+        assert!(!keep_for_release(&Bytes::Reading, true, true, UNMAPS));
     }
 }
