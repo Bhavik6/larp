@@ -239,24 +239,6 @@ fn finish_send(push: usize, ready: Vec<u64>, early: u64, waited_frames: u64) {
     if waited_frames > 0 {
         FRAME[WAITED_FRAMES].fetch_add(waited_frames, Relaxed);
     }
-    q.unstamped += stamped;
-    let mut ready = Vec::new();
-    let mut early = 0u64;
-    while let Some(w) = q.entries.front() {
-        let over = q.entries.len() > LIMIT;
-        if !over && (w.stamp == 0 || finished < w.stamp) {
-            break;
-        }
-        early += u64::from(over && (w.stamp == 0 || finished < w.stamp));
-        FRAME[WAITED_FRAMES].fetch_add(frame.saturating_sub(w.frame), Relaxed);
-        ready.push(w.slot);
-        q.entries.pop_front();
-        q.unstamped = q.unstamped.saturating_sub(1);
-    }
-    (ready, early)
-}
-
-fn finish_send(push: usize, ready: Vec<u64>, early: u64) {
     if early > 0 {
         FRAME[EARLY].fetch_add(early, Relaxed);
         if EARLY_SAID.swap(1, Relaxed) == 0 {
