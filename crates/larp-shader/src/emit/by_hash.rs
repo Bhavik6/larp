@@ -606,3 +606,19 @@ impl Feed {
         }
     }
 }
+
+#[cfg(test)]
+mod shadow_mask_tests {
+    use super::{Rule, idle_lds_reads_of, rule_of};
+
+    /// The shadow-mask passes reduce a tile's box over the whole console wave; a half-wave's
+    /// box tests the upper four rows of the tile against their own entries. They are exact
+    /// wave-wide programs, and their inactive lanes' LDS reads are left idle as on the console.
+    #[test]
+    fn generate_shadow_masks_stays_one_wave() {
+        for h in [0xbc76_c37f_9fa3_672b, 0x12b0_005a_30bc_18a9] {
+            assert!(matches!(rule_of(h), Some(Rule::WaveWide)), "{h:016x}");
+            assert!(idle_lds_reads_of(h), "{h:016x}");
+        }
+    }
+}
