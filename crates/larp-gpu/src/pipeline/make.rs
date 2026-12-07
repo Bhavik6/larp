@@ -133,16 +133,24 @@ impl Pending {
             done.notify_all();
             return;
         }
-        let host = || match &self.base {
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
-            Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
-                if let Some(p) = &made {
-                    tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
-                    #[cfg(feature = "diagnostics")]
-                    crate::draw::quad_variant_made(p.quad_stage);
+        let host = || {
+            // A late pipeline prepared during play and released unasked is
+            // kept for a bounded time: its first draw then finds it here
+            // instead of making it again on the drawing thread.
+            if let Some(made) = take_retained(&self.key) {
+                return Some(made);
+            }
+            match &self.base {
+                None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+                Some(base) => {
+                    let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                    if let Some(p) = &made {
+                        tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
+                        #[cfg(feature = "diagnostics")]
+                        crate::draw::quad_variant_made(p.quad_stage);
+                    }
+                    made
                 }
-                made
             }
         };
         // A graphics pipeline nothing has asked for is made only for its
@@ -177,9 +185,10 @@ impl Pending {
                 refresh_drawn_commit_guard();
             }
             let _ = self.made.set(made);
-        } else {
-            RELEASED.fetch_add(1, Ordering::Relaxed);
-            drop(made);
+        } else if let Some(made) = made.take() {
+            if !retain_late_pipeline(&self.key, made) {
+                RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
         }
         {
             let (lock, done) = &DONE;
@@ -325,7 +334,14 @@ const LOW_COMMIT_HEADROOM_BYTES: u64 = 8 << 30;
 /// Stop retaining additional previously-drawn graphics pipelines once Windows
 /// commit headroom drops below 4 GiB so 16-32 GiB PCs cannot OOM.
 const DRAWN_LOW_COMMIT_HEADROOM_BYTES: u64 = 4 << 30;
+/// Resume retention only once headroom recovers above this, so a machine
+/// hovering at the floor does not retain and reclaim on every sample.
+const DRAWN_RESUME_COMMIT_HEADROOM_BYTES: u64 = 6 << 30;
 const DRAWN_COMMIT_CHECK_STRIDE: u64 = 64;
+/// At most this many late-created graphics pipelines are kept between their
+/// making and their first draw. Small: the cache only bridges the gap for
+/// pipelines the title prepares during play, not the menu's whole set.
+const LATE_RETENTION_CAP: usize = 64;
 const COMMIT_SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 static DRAWN_COMMIT_LOW: AtomicBool = AtomicBool::new(false);
@@ -352,23 +368,124 @@ fn drawn_commit_headroom_low(headroom_bytes: u64) -> bool {
 }
 
 fn refresh_drawn_commit_guard() {
-    if DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
-        return;
-    }
-    if let Some(commit) = SystemCommit::sample()
-        && drawn_commit_headroom_low(commit.headroom())
-    {
-        DRAWN_COMMIT_LOW.store(true, Ordering::Relaxed);
-        if !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+    let Some(commit) = SystemCommit::sample() else { return };
+    let headroom = commit.headroom();
+    if drawn_commit_headroom_low(headroom) {
+        let was_low = DRAWN_COMMIT_LOW.swap(true, Ordering::Relaxed);
+        if !was_low {
             tracing::warn!(
                 used_mib = commit.used >> 20,
                 limit_mib = commit.limit >> 20,
-                headroom_mib = commit.headroom() >> 20,
+                headroom_mib = headroom >> 20,
                 floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
                 "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline retention to avoid OOM"
             );
+            clear_retained("commit headroom below 4 GiB");
         }
+        if was_low && !DRAWN_COMMIT_WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                used_mib = commit.used >> 20,
+                limit_mib = commit.limit >> 20,
+                headroom_mib = headroom >> 20,
+                floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
+                "pipelines: Windows commit headroom is still below 4 GiB"
+            );
+        }
+    } else if headroom > DRAWN_RESUME_COMMIT_HEADROOM_BYTES
+        && DRAWN_COMMIT_LOW.swap(false, Ordering::Relaxed)
+    {
+        tracing::info!(
+            used_mib = commit.used >> 20,
+            limit_mib = commit.limit >> 20,
+            headroom_mib = headroom >> 20,
+            resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
+            "pipelines: Windows commit headroom recovered; resuming pipeline retention"
+        );
     }
+}
+
+/// A late-created host pipeline kept between its making and its first draw.
+///
+/// SAFETY: D3D12 pipeline states and root signatures are free-threaded. The
+/// cache mutex serialises every access, and an entry moves only into the
+/// `Pending` whose key it was made for; it is never shared.
+struct Retained(HostPipeline);
+unsafe impl Send for Retained {}
+
+static LATE_RETAINED: Mutex<VecDeque<(String, Retained)>> = Mutex::new(VecDeque::new());
+static LATE_SEEN: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+static LATE_HITS: AtomicU64 = AtomicU64::new(0);
+static LATE_FIRST: AtomicU64 = AtomicU64::new(0);
+static LATE_REPEAT: AtomicU64 = AtomicU64::new(0);
+static LATE_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps `made` for the first draw with `key` if it was prepared while the
+/// title was playable. Returns false when the caller must release it.
+///
+/// `LATE_SEEN` tells a key's first late creation from a repeated one after
+/// eviction; a pipeline skipped because its blob is on disk never reaches
+/// here (`unless_on_disk`), so cached-blob loads are not counted as
+/// creations.
+fn retain_late_pipeline(key: &str, made: HostPipeline) -> bool {
+    if made.compute || holding_input() || !keep_drawn_pipelines_enabled() || DRAWN_COMMIT_LOW.load(Ordering::Relaxed) {
+        return false;
+    }
+    let first = {
+        let seen = LATE_SEEN.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+        let mut seen = seen.lock().unwrap_or_else(|e| e.into_inner());
+        seen.insert(key.to_owned())
+    };
+    if first {
+        LATE_FIRST.fetch_add(1, Ordering::Relaxed);
+    } else {
+        LATE_REPEAT.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut retained = LATE_RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+    if retained.len() >= LATE_RETENTION_CAP {
+        retained.pop_front();
+        LATE_EVICTED.fetch_add(1, Ordering::Relaxed);
+    }
+    retained.push_back((key.to_owned(), Retained(made)));
+    true
+}
+
+/// Takes the pipeline kept for `key`, if any.
+fn take_retained(key: &str) -> Option<HostPipeline> {
+    let mut retained = LATE_RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+    let at = retained.iter().position(|(kept, _)| kept == key)?;
+    let (_, Retained(made)) = retained.remove(at)?;
+    drop(retained);
+    let hits = LATE_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if hits <= 8 || hits.is_power_of_two() {
+        tracing::info!(
+            hits,
+            first = LATE_FIRST.load(Ordering::Relaxed),
+            repeated = LATE_REPEAT.load(Ordering::Relaxed),
+            evicted = LATE_EVICTED.load(Ordering::Relaxed),
+            "pipelines: reused a late-created graphics pipeline instead of making it again"
+        );
+    }
+    Some(made)
+}
+
+/// Drops every retained late pipeline now; they were never queued, so no
+/// command list or GPU submission owns them.
+fn clear_retained(why: &str) {
+    let mut retained = LATE_RETAINED.lock().unwrap_or_else(|e| e.into_inner());
+    let count = retained.len();
+    let dropped: Vec<_> = retained.drain(..).collect();
+    drop(retained);
+    if count > 0 {
+        tracing::warn!(
+            count,
+            why,
+            first = LATE_FIRST.load(Ordering::Relaxed),
+            repeated = LATE_REPEAT.load(Ordering::Relaxed),
+            reused = LATE_HITS.load(Ordering::Relaxed),
+            "pipelines: reclaimed late-created graphics pipelines"
+        );
+    }
+    drop(dropped);
 }
 
 fn drawn_before(key: &str) -> bool {
@@ -1225,7 +1342,8 @@ fn progress() {
                         }
                         commit_warning_active = low;
                     }
-                    if keep_drawn_pipelines_enabled() && drawn_commit_headroom_low(commit.headroom()) {
+                    if keep_drawn_pipelines_enabled() {
+                        // Sample both ways so retention resumes above 6 GiB.
                         refresh_drawn_commit_guard();
                     }
                 }
@@ -1979,6 +2097,11 @@ mod tests {
         assert!(drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES - 1));
         assert!(!drawn_commit_headroom_low(DRAWN_LOW_COMMIT_HEADROOM_BYTES));
         assert!(!drawn_commit_headroom_low(16 << 30));
+        // Retention pauses at 4 GiB and only resumes above 6 GiB.
+        assert!(DRAWN_RESUME_COMMIT_HEADROOM_BYTES > DRAWN_LOW_COMMIT_HEADROOM_BYTES);
+        assert_eq!(DRAWN_RESUME_COMMIT_HEADROOM_BYTES, 6 << 30);
+        assert!(!drawn_commit_headroom_low(DRAWN_RESUME_COMMIT_HEADROOM_BYTES));
+        assert!(LATE_RETENTION_CAP <= 64);
     }
 
     #[test]
