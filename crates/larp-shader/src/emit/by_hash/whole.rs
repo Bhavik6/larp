@@ -30,13 +30,6 @@
     // Each host wave on its own gives the upper four rows of the tile their own box, tested
     // by lanes 32-63 against entries 32-63 only, and two paths through one tile.
     (0x0a5ecfee6b79e13b, Rule::WaveWide),
-    // CS_GenerateShadowMasks and CS_GenerateShadowMasks_Raytraced: the wave-wide values of
-    // CS_GenerateShadowMasks_HairOnly (0a5ecfee6b79e13b) at other offsets (the list loop's step
-    // of 64 at 0x7598 / 0x7530, the first-lane atomics from 0x77fc / 0x776c, ends at 0x7c20 /
-    // 0x7b90). A half-wave's box and masks make mismatched 8 x 4 blocks of the shadow mask;
-    // the whole console wave's keep the 8 x 8 tile.
-    (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
-    (0x12b0_005a_30bc_18a9, Rule::WaveWide),
     // CS_ProjDecalResolve_Vectorized (64 x 1 x 1: an 8 x 8 pixel tile). 0x398: s80 is the
     // number of lanes inside the target (`s_bcnt1_i32_b64` of EXEC after the bounds test).
     // Each round of the decal loop (0x1c30) takes the lowest decal of every lane's own mask
